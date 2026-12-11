@@ -14,20 +14,26 @@ if [ ! -f "$LILU_SRC/Lilu/Headers/plugin_start.hpp" ]; then
   git clone -q --depth 1 --branch 1.7.2 https://github.com/acidanthera/Lilu "$LILU_SRC"
 fi
 SDK=$(xcrun --sdk macosx --show-sdk-path)
-K=$SDK/System/Library/Frameworks/Kernel.framework/Headers
+if [ -n "${MACKERNELSDK:-}" ]; then
+  K="$MACKERNELSDK/Headers"
+  KLIB="-L$MACKERNELSDK/Library/universal -L$SDK/usr/lib"
+else
+  K="$SDK/System/Library/Frameworks/Kernel.framework/Headers"
+  KLIB="-L$SDK/usr/lib"
+fi
 OUT=out/LegionCpuPower.kext/Contents
 rm -rf out/LegionCpuPower.kext
 mkdir -p "$OUT/MacOS" out/obj
 FLAGS="-arch x86_64 -mmacosx-version-min=10.15 -mkernel -nostdinc -fno-builtin -fno-common -fno-stack-protector
  -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT -isystem $(clang -print-resource-dir)/include -I$K -O2 -Wall -Wno-unused-parameter"
 CXXFLAGS="$FLAGS -fapple-kext -std=gnu++17 -nostdinc++ -fno-exceptions -fno-rtti -fno-use-cxa-atexit -Wno-inconsistent-missing-override
- -I$LILU_SRC/Lilu -DPRODUCT_NAME=LegionCpuPower -DMODULE_VERSION=$VERSION -fvisibility=hidden -D__ACIDANTHERA_MAC_SDK=1 -Wno-sign-conversion -Wno-shadow"
+ -I$LILU_SRC/Lilu -DPRODUCT_NAME=LegionCpuPower -DMODULE_VERSION=$VERSION -DLILU_CUSTOM_IOKIT_INIT=1 -fvisibility=hidden -D__ACIDANTHERA_MAC_SDK=1 -Wno-sign-conversion -Wno-shadow"
 clang++ $CXXFLAGS -c src/LegionCpuPower.cpp -o out/obj/LegionCpuPower.o
 clang++ $CXXFLAGS -Wno-unused-function -c "$LILU_SRC/Lilu/Library/plugin_start.cpp" -o out/obj/plugin_start.o
 clang $FLAGS -std=gnu11 -DKEXT_ID=org.watchthelight.LegionCpuPower -DKEXT_VERSION="\"$VERSION\"" \
   -c src/kmod_info.c -o out/obj/kmod_info.o
 clang++ -arch x86_64 -mmacosx-version-min=10.15 -nostdlib -Xlinker -kext -Xlinker -export_dynamic \
-  out/obj/LegionCpuPower.o out/obj/plugin_start.o out/obj/kmod_info.o -L"$SDK/usr/lib" -lkmodc++ -lkmod -lcc_kext \
+  out/obj/LegionCpuPower.o out/obj/plugin_start.o out/obj/kmod_info.o $KLIB -lkmodc++ -lkmod -lcc_kext \
   -o "$OUT/MacOS/LegionCpuPower"
 cp Info.plist "$OUT/Info.plist"
 BIN="$OUT/MacOS/LegionCpuPower"
