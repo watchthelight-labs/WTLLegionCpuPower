@@ -17,6 +17,10 @@
 - Heat guard: it steps the power limit down when 30 of the last 60 seconds were at 100 C or more, not 60 in a row. The
   cooler of the Legion 5 15IAX10 swings between 93 and 104 C, so the old counter was reset before it reached 60 and the
   guard never stepped. `debug.legioncpu.status` shows `hot N of 60 s`.
+- Custom fan curve: each of the ten points must be a fan level from 1 to 10. The sysctl used to take 0 to 255 and wrote
+  it to the EC. `debug.legioncpu.fancurve` now answers EINVAL outside that range, the boot-time script ignores such a
+  curve, and LegionFan limits its sliders to 1 to 10 and no longer traps on `nan` or `inf` in its settings file. "Load current" shows a point that the EC reports as 0 as 1 (the kext refuses 0).
+  LegionFan was not built or run for this change.
 - Host tests for the pass bookkeeping: `bash tests/run.sh`.
 
 ## 0.4.2 (2026-11-26)

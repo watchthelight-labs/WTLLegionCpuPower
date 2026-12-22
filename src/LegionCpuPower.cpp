@@ -32,7 +32,7 @@
 //      and 3, 10 s at 95 C or more switches to full speed until the package has been below 80 C for a minute.
 //      On this EC generation (0x5508) the EC only follows FNST and the table in Lenovo's Custom power mode, so modes
 //      1-3 switch to Custom (GZFD.WMAA 0x2C with 0xFF; AC only) and fan=0 puts the previous mode back. Curve values are
-//      fan levels 1-10 (LenovoLegionLinux model_s2cn). No mode change in the first two minutes after boot (GPU bring-up).
+//      fan levels 1-10 (LenovoLegionLinux model_s2cn); the sysctl refuses anything else with EINVAL. No mode change in the first two minutes after boot (GPU bring-up).
 //
 // sched macOS does not know P-cores from E-cores. On Intel the scheduler picks an idle CPU in choose_processor_smt
 //      (xnu osfmk/kern/sched_prim.c): first from pset->perfcontrol_cpu_preferred_bitmask, then from CPUs outside
@@ -546,15 +546,7 @@ int sysctlCurve(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
     int err = sysctl_handle_string(oidp, buf, sizeof(buf), req);
     if (err || !req->newptr) return err;
     uint8_t v[10];
-    const char *p = buf;
-    for (int i = 0; i < 10; i++) {
-        unsigned n = 0, digits = 0;
-        while (*p >= '0' && *p <= '9' && digits < 4) { n = n * 10 + (unsigned)(*p++ - '0'); digits++; }
-        if (!digits || n > 255) return EINVAL;
-        v[i] = (uint8_t)n;
-        if (i < 9 && *p++ != ',') return EINVAL;
-    }
-    if (*p && *p != '\n') return EINVAL;
+    if (!lcp_curve_parse(buf, v)) return EINVAL;  // ten fan levels, 1 to 10 each
     memcpy(gCurveWant, v, 10);
     gCurveWantSet = true;
     return 0;

@@ -30,6 +30,31 @@ check "kext does not link _mp_cpus_call (Private KPI)" absent '^\s*(extern )?[a-
 check "give-up status text names both causes" grep -q "or the recommended mask is empty" src/LegionCpuPower.cpp
 check "heat guard counts a window, not a run" grep -q 'lcp_heat_tick(&gHotBits' src/LegionCpuPower.cpp
 check "the call mode is NOSYNC (2)" grep -q 'define LCP_NOSYNC 2' src/lcp_logic.h
+check "kext takes the curve through lcp_curve_parse" grep -q 'lcp_curve_parse(buf' src/LegionCpuPower.cpp
+
+# the apply script on a copy that reads a test settings file and logs the sysctl calls instead of making them
+mkdir -p "$T/bin"
+printf '#!/bin/sh\necho "$@" >> "%s/sysctl.log"\n' "$T" > "$T/bin/sysctl"
+printf '#!/bin/sh\nexit 0\n' > "$T/bin/logger"
+chmod +x "$T/bin/sysctl" "$T/bin/logger"
+sed "s#^F=.*#F=\"$T/settings\"#" legionfan/legion-fan-apply.sh > "$T/apply.sh"
+applied() {  # applied <curve>: does the script write this curve to the kext?
+  : > "$T/sysctl.log"
+  printf 'mode=curve\ncurve=%s\n' "$1" > "$T/settings"
+  PATH="$T/bin:$PATH" bash "$T/apply.sh" >/dev/null 2>&1
+  grep -q "fancurve=$1" "$T/sysctl.log"
+}
+refused() { ! applied "$1"; }
+for c in 1,1,1,1,1,1,1,1,1,1 2,2,3,4,5,6,7,8,9,10 10,10,10,10,10,10,10,10,10,10; do check "apply script passes $c" applied "$c"; done
+for c in 0,0,0,0,0,0,0,0,0,0 0,2,3,4,5,6,7,8,9,10 2,2,3,4,5,6,7,8,9,11 255,255,255,255,255,255,255,255,255,255 999,2,3,4,5,6,7,8,9,10 2,2,3,4,5,6,7,8,9; do
+  check "apply script refuses $c" refused "$c"
+done
+
+# LegionFan.swift cannot be built here: check that the limits are in the source
+check "app clamps curve points to 1-10 and rejects nan" grep -q 'static func level' legionfan/LegionFan.swift
+check "app slider range is 1...10" grep -q 'in: 1...10' legionfan/LegionFan.swift
+check "app has no slider range from 0" absent 'in: 0\.\.\.' legionfan/LegionFan.swift
+check "app saves clamped levels" grep -q 'Int(Fan.level(' legionfan/LegionFan.swift
 
 # tools/cpuload.py: cores read long ago are not averaged with fresh ones
 PY=$(command -v python3 || command -v python || echo python3)

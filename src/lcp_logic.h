@@ -166,4 +166,28 @@ static inline bool lcp_heat_tick(uint64_t *bits, int tempC, int *hot) {
     return true;
 }
 
+// fan curve: ten points, each a fan level 1 to 10
+#define LCP_CURVE_POINTS 10
+#define LCP_CURVE_MIN 1
+#define LCP_CURVE_MAX 10
+static inline bool lcp_curve_ok(const uint8_t v[LCP_CURVE_POINTS]) {
+    for (int i = 0; i < LCP_CURVE_POINTS; i++)
+        if (v[i] < LCP_CURVE_MIN || v[i] > LCP_CURVE_MAX) return false;
+    return true;
+}
+// "a,b,..,j" with an optional newline at the end; false leaves out untouched
+static inline bool lcp_curve_parse(const char *p, uint8_t out[LCP_CURVE_POINTS]) {
+    uint8_t v[LCP_CURVE_POINTS];
+    for (int i = 0; i < LCP_CURVE_POINTS; i++) {
+        unsigned n = 0, digits = 0;
+        while (*p >= '0' && *p <= '9' && digits < 4) { n = n * 10 + (unsigned)(*p++ - '0'); digits++; }
+        if (!digits || n < LCP_CURVE_MIN || n > LCP_CURVE_MAX) return false;
+        v[i] = (uint8_t)n;
+        if (i < LCP_CURVE_POINTS - 1 && *p++ != ',') return false;
+    }
+    if (*p && *p != '\n') return false;
+    for (int i = 0; i < LCP_CURVE_POINTS; i++) out[i] = v[i];
+    return true;
+}
+
 #endif

@@ -258,6 +258,25 @@ static void test_heat(void) {
     for (int t = 0; t < 100; t++) CHECK(!lcp_heat_tick(&bits, -1, &hot));
 }
 
+static void test_curve(void) {
+    uint8_t v[10], keep[10] = {9, 9, 9, 9, 9, 9, 9, 9, 9, 9};
+    CHECK(lcp_curve_parse("2,2,3,4,5,6,7,8,9,10", v) && v[0] == 2 && v[9] == 10);
+    CHECK(lcp_curve_parse("1,1,1,1,1,1,1,1,1,1\n", v) && v[5] == 1);
+    CHECK(lcp_curve_parse("10,10,10,10,10,10,10,10,10,10", v) && v[3] == 10);
+    CHECK(lcp_curve_ok(v));
+    const char *bad[] = {"0,0,0,0,0,0,0,0,0,0", "0,2,3,4,5,6,7,8,9,10", "2,2,3,4,5,6,7,8,9,11", "255,255,255,255,255,255,255,255,255,255",
+                         "2,2,3,4,5,6,7,8,9,256", "2,2,3,4,5,6,7,8,9", "2,2,3,4,5,6,7,8,9,10,5", "2,2,3,4,5,6,7,8,9,x",
+                         "", "2,2,3,4,5,6,7,8,9,10 ", " 2,2,3,4,5,6,7,8,9,10", "-1,2,3,4,5,6,7,8,9,10", "2;2;3;4;5;6;7;8;9;10",
+                         "2,2,3,4,5,6,7,8,9,00010000"};
+    for (unsigned i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        memcpy(v, keep, 10);
+        CHECK(!lcp_curve_parse(bad[i], v));
+        CHECK(memcmp(v, keep, 10) == 0);
+    }
+    uint8_t z[10] = {0}, hi[10] = {11, 11, 11, 11, 11, 11, 11, 11, 11, 11}, ok[10] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    CHECK(!lcp_curve_ok(z) && !lcp_curve_ok(hi) && lcp_curve_ok(ok));
+}
+
 int main(void) {
     test_all_answer();
     test_cpu_never_answers();
@@ -268,6 +287,7 @@ int main(void) {
     test_sched_off();
     test_sched_setup();
     test_heat();
+    test_curve();
     printf("%d checks, %d failed\n", checks, fails);
     return fails ? 1 : 0;
 }

@@ -65,7 +65,7 @@ Both fixes are on at boot. They can be changed at runtime, and a reboot always r
 | `debug.legioncpu.sched` | 1 = the scheduler prefers the two favoured P-cores and avoids the E-cores, 0 = stock (see below) |
 | `debug.legioncpu.guard` | 1 = heat guard (below), 0 = only the CPU's own thermal throttling |
 | `debug.legioncpu.fan` | 0 auto (firmware curve), 1 full speed, 2 custom curve, 3 low |
-| `debug.legioncpu.fancurve` | the ten points of the custom curve, fan levels 1-10, e.g. `2,2,3,4,5,6,7,8,9,10` |
+| `debug.legioncpu.fancurve` | the ten points of the custom curve, fan levels 1-10, e.g. `2,2,3,4,5,6,7,8,9,10`; other values are refused |
 | `debug.legioncpu.status` | read-only state |
 
 Example: `sudo sysctl -w debug.legioncpu.pl=0`.
@@ -137,7 +137,8 @@ Measured: full speed 5500-5700 rpm, the firmware curve 3300-4300 rpm at the same
 
 **LegionFan** (`legionfan/`) is a menu bar app for this: Auto, Low, Full speed, Custom curve and a ten-slider curve
 editor, with the fan speeds in the menu. A root LaunchDaemon applies the saved choice at boot, before login; the app
-starts at login. `legionfan/build.sh`, then `sudo legionfan/install.sh` (`--remove` uninstalls).
+starts at login. "Load current" shows the curve the kext reports; a point of 0 becomes 1, because the kext refuses
+0 and the curve could not be applied otherwise. `legionfan/build.sh`, then `sudo legionfan/install.sh` (`--remove` uninstalls).
 
 LegionFan 0.3 also has a CPU profile (Performance, Balanced, Battery saver: EPP 0, 32, 128), switches for the P-core
 preference and the heat guard, and a glass-style panel (needs macOS 26).

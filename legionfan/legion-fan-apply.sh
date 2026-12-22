@@ -2,7 +2,7 @@
 # <wtl> project: legioncpupower | file: legionfan/legion-fan-apply.sh | author: watchthelight </wtl>
 # Runs as root from the LaunchDaemon org.watchthelight.legionfan: at boot (before login) and whenever the menu app
 # changes /Library/Application Support/LegionFan/settings. Applies mode= (auto, low, full, curve), curve= (ten
-# comma-separated EC values), profile= (performance, balanced, saver: EPP 0 / 32 / 128, saver also turns sched off),
+# comma-separated fan levels, 1 to 10 each), profile= (performance, balanced, saver: EPP 0 / 32 / 128, saver also turns sched off),
 # sched= and guard= (0 or 1) to LegionCpuPower's sysctls. Anything that does not match exactly is ignored.
 set -u
 F="/Library/Application Support/LegionFan/settings"
@@ -10,7 +10,7 @@ F="/Library/Application Support/LegionFan/settings"
 sysctl -n debug.legioncpu.fan >/dev/null 2>&1 || { logger -t legionfan "LegionCpuPower fan sysctl missing"; exit 0; }
 mode=$(sed -n 's/^mode=//p' "$F" | head -1)
 curve=$(sed -n 's/^curve=//p' "$F" | head -1)
-if [[ "$curve" =~ ^[0-9]{1,3}(,[0-9]{1,3}){9}$ ]]; then
+if [[ "$curve" =~ ^(10|[1-9])(,(10|[1-9])){9}$ ]]; then
   sysctl -w debug.legioncpu.fancurve="$curve" >/dev/null
 fi
 profile=$(sed -n 's/^profile=//p' "$F" | head -1)
