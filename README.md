@@ -96,17 +96,19 @@ Up to 0.4.1 that call ran once a second. Since 0.4.2 it runs ten times after sta
 requests back, when `epp` changes, and every `hwpcheck` seconds (60 by default). After the first pass there is
 nothing left to write on the author's machine (`rewrites 24` after hours, one per core), so nothing is lost.
 
-Why it matters: two machines have panicked with a core that did not answer such a call.
+Why it matters: three machines have panicked with a core that did not answer such a call.
 
 - On the author's Legion 5 15IAX10, several long sessions on the experimental Intel graphics driver
   ([XeGfx](https://github.com/watchthelight-labs/WTLIntelGfx)) ended that way after one to several hours.
 - On a tester's ThinkBook 16 G7+ (Core Ultra 5 225H) three `mp_kdp_enter() timed-out` panics on 0.4.1, one with this
   plugin's tick in the backtrace; he reports none since he boots with `-legioncpunohwp`
   ([issue 1](https://github.com/watchthelight-labs/WTLLegionCpuPower/issues/1)).
+- On KSLengYu's Legion Pro 5 16IAX10 (Core Ultra 7 255HX) 0.4.2 with the default `hwpcheck=60` panicked after two hours
+  idle, with 19 of 20 cores answering ([pull request 3](https://github.com/watchthelight-labs/WTLLegionCpuPower/pull/3)).
 
 The core that panics is not the one that stopped answering, so the stacks in the report do not name the cause. What
-stalls that core is not known. 0.4.2 asks 60 times less often; whether that is enough is not known either, since it
-has only been booted, not run for hours under load.
+stalls that core is not known. 0.4.2 asks 60 times less often, and the third report shows that this is not enough. Pull
+request 3 visits the cores one at a time and stops none of them; it is not merged yet.
 
 If you see a freeze or a panic that names `mp_rendezvous` or `mp_kdp_enter`, set `sudo sysctl debug.legioncpu.hwp=0`
 or boot with `-legioncpunohwp`, and please say so in issue 1 with the panic report.
