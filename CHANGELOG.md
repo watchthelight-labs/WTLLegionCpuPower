@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- The per-CPU work (HWP requests, and the capabilities for the scheduler setup) no longer uses `mp_rendezvous_no_intrs`
+  or any thread binding. It is queued on every core with `mp_cpus_call` in NOSYNC mode and never waited for: results go
+  into one slot per core, a done mask says who has answered, and a new pass starts only when all have. A core that is
+  late or silent shows in `debug.legioncpu.status` (`waiting for N of M cpus since S s`) and is not waited for.
+  The kernel symbol `_mp_cpus_call` is looked up at load; without it `hwp` and `sched` stay off. Not run on hardware.
+- `-legioncpunosched` skips the scheduler setup completely (it used to read every core with the all-core stop anyway,
+  also with `-legioncpunohwp`), and the setup gives up after five tries with `gave up: no HWP range from all recommended
+  cpus (or the recommended mask is empty)` in the status instead of repeating every second.
+- Host tests for the pass bookkeeping: `bash tests/run.sh`.
+
 ## 0.4.2 (2026-11-26)
 
 - The HWP check on all cores (`mp_rendezvous_no_intrs`, every core stopped with interrupts off) no longer runs every

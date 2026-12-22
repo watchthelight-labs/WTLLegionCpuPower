@@ -35,7 +35,8 @@ throttling takes over before 120 W or 5.4 GHz is reached. Better cooling (a stan
 
 - Intel Arrow Lake: CPUID family 6, model 0xC5 or 0xC6. The plugin reads the model with the CPUID instruction, so an
   OpenCore `Cpuid1Data` spoof does not hide it. On any other CPU it loads and does nothing.
-- macOS Tahoe (Darwin 25). The HWP fix needs the kernel symbol `_xcpm_hwp_enabled`; if it is missing, that fix stays off.
+- macOS Tahoe (Darwin 25). The HWP fix needs the kernel symbols `_xcpm_hwp_enabled` and `_mp_cpus_call`; if one is
+  missing, that fix and the scheduler preference stay off.
 - XCPM active (`sysctl machdep.xcpm.mode` = 1), with `plugin-type` = 1 on the first CPU (SSDT-PLUG or SSDT-PLUG-ALT).
 - Lilu 1.7.x.
 
@@ -46,7 +47,7 @@ throttling takes over before 120 W or 5.4 GHz is reached. Better cooling (a stan
 3. Reboot. Check it with `sysctl debug.legioncpu.status`:
 
 ```
-cpu arrow lake, xcpm hwp flag 0, hwp 1 (rewrites 24, passes 12, check 60 s), pl 1 (guard 1, cap 0 W, steps 0), epp 32, pkg 61 C 18 W, mchbar mapped, ...
+cpu arrow lake, xcpm hwp flag 0, hwp 1 (async, rewrites 24, passes 12, check 60 s), pl 1 (guard 1, cap 0 W, steps 0), epp 32, pkg 61 C 18 W, mchbar mapped, ...
 ```
 
 If it says `MCHBAR power limit locked`, your firmware locked the copy and only the HWP fix applies.
@@ -87,29 +88,36 @@ load: 1 thread +10-13 %, 4 threads +13 %, 8 threads +7 %, 24 threads +1 %. Statu
 not ours (a thread_call pileup), yet the scheduler path has not been run for long since, so treat `sched` as
 experimental. The author runs with it off.
 
-## Open question: the cross-CPU call
+## The cross-CPU call
 
-With `hwp=1` the plugin writes the per-core HWP requests through `mp_rendezvous_no_intrs`, a call that runs on every
-core with interrupts off. If any core does not answer for about two seconds, the kernel panics.
+With `hwp=1` the plugin has to write the HWP request of every core, and the scheduler setup has to read every core's
+capabilities. Up to 0.4.2 both used `mp_rendezvous_no_intrs`, a call that stops all cores with interrupts off until every
+core has answered. If one core does not answer for about two seconds, the kernel panics.
 
-Up to 0.4.1 that call ran once a second. Since 0.4.2 it runs ten times after start, then only when XCPM takes the
-requests back, when `epp` changes, and every `hwpcheck` seconds (60 by default). After the first pass there is
-nothing left to write on the author's machine (`rewrites 24` after hours, one per core), so nothing is lost.
-
-Why it matters: two machines have panicked with a core that did not answer such a call.
+Two machines panicked that way, the second after one to several hours:
 
 - On the author's Legion 5 15IAX10, several long sessions on the experimental Intel graphics driver
-  ([XeGfx](https://github.com/watchthelight-labs/WTLIntelGfx)) ended that way after one to several hours.
-- On a tester's ThinkBook 16 G7+ (Core Ultra 5 225H) three `mp_kdp_enter() timed-out` panics on 0.4.1, one with this
-  plugin's tick in the backtrace; he reports none since he boots with `-legioncpunohwp`
-  ([issue 1](https://github.com/watchthelight-labs/WTLLegionCpuPower/issues/1)).
+  ([XeGfx](https://github.com/watchthelight-labs/WTLIntelGfx)).
+- On a tester's ThinkBook 16 G7+ (Core Ultra 5 225H), three `mp_kdp_enter() timed-out` panics on 0.4.1, one with this
+  plugin's tick in the backtrace ([issue 1](https://github.com/watchthelight-labs/WTLLegionCpuPower/issues/1)).
 
-The core that panics is not the one that stopped answering, so the stacks in the report do not name the cause. What
-stalls that core is not known. 0.4.2 asks 60 times less often; whether that is enough is not known either, since it
-has only been booted, not run for hours under load.
+The core that panics is not the one that stopped answering, so the stacks do not name the cause, and what stalls that
+core is not known.
 
-If you see a freeze or a panic that names `mp_rendezvous` or `mp_kdp_enter`, set `sudo sysctl debug.legioncpu.hwp=0`
-or boot with `-legioncpunohwp`, and please say so in issue 1 with the panic report.
+Now the plugin no longer stops anything. It queues the work with `mp_cpus_call` in NOSYNC mode, which puts the call on
+each core's list and returns at once. Every core writes its result into its own slot and sets its bit in a done mask.
+The once-a-second tick looks at the mask on later ticks and never waits. A new pass is queued only when every core has
+answered the last one, so a slow core should cost a late pass, not a panic, and xnu's call buffers should not run out. This has not run on
+hardware yet.
+`debug.legioncpu.status` shows `waiting for 1 of 24 cpus since 90 s` while a core owes an answer; `async` when none does.
+The function is not exported to kexts, so the plugin looks it up at load with Lilu. If that fails, `hwp` and `sched` stay
+off and the status says `no per-cpu calls: _mp_cpus_call not found`.
+
+What is still open: why a core is slow to answer, and whether one that never answers is stuck for good. Both would show
+in that status line. If you see one, please post it in issue 1 with the panic report if there is one.
+
+`-legioncpunohwp` with `-legioncpunosched` now means no cross-CPU call at all. With only `-legioncpunohwp`, the scheduler
+setup reads the capabilities with the same queued call, at most five times.
 
 ## Fans (Legion 5 15IAX10)
 
@@ -137,7 +145,8 @@ preference and the heat guard, and a glass-style panel (needs macOS 26).
 
 - MCHBAR + 0x59A0 (package power limit 1/2): set to MSR 0x610's value without the lock bit. Restored on `pl=0`.
 - IA32_HWP_REQUEST (MSR 0x774) on every core: min = lowest, max = highest from IA32_HWP_CAPABILITIES (0x771),
-  desired 0 (hardware decides), EPP from the sysctl. Checked once a second and written again if something changed it.
+  desired 0 (hardware decides), EPP from the sysctl. Checked when something can have changed and every `hwpcheck`
+  seconds, and written again if something changed it.
 - The kernel variable `_xcpm_hwp_enabled` set to 0 while hwp=1, so XCPM stops writing HWP requests (it writes
   IA32_PERF_CTL instead, which the CPU ignores while HWP is enabled). Set back to 1 on `hwp=0`.
 

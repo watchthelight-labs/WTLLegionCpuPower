@@ -11,7 +11,10 @@
 //      max 54 stops P-cores at 3.3 GHz and E-cores at 3.8 GHz. With hwp=1 this kext clears XCPM's _xcpm_hwp_enabled flag
 //      (XCPM then writes IA32_PERF_CTL, which the CPU ignores while HWP is enabled) and programs each core's request
 //      itself: min = lowest, max = highest from IA32_HWP_CAPABILITIES (0x771), desired 0 (autonomous), EPP from
-//      debug.legioncpu.epp. The request is checked every second and written again if anything changed it.
+//      debug.legioncpu.epp. The request is checked when something can have changed and every hwpcheck seconds, and
+//      written again if anything changed it. The check reaches the other cpus with mp_cpus_call (NOSYNC): the call is
+//      queued on each cpu and never waited for, a cpu that answers late shows in the status and delays only the next
+//      pass. Without the kernel symbol _mp_cpus_call there is no per-cpu work: hwp and sched stay off.
 //
 // pl   The firmware keeps a second package power limit in MCHBAR + 0x59A0 and sets it to about 30 W at boot; Lenovo's
 //      Windows software raises it, nothing does under macOS. The CPU obeys the lower of it and MSR 0x610 (PL1 120 W,
@@ -55,9 +58,10 @@
 #include <kern/thread_call.h>
 #include <sys/sysctl.h>
 
+#include "lcp_logic.h"
+
 extern "C" {
 int cpu_number(void);
-void mp_rendezvous_no_intrs(void (*action)(void *), void *arg);
 int rdmsr_carefully(uint32_t msr, uint32_t *lo, uint32_t *hi);
 }
 
@@ -65,7 +69,6 @@ namespace {
 
 constexpr uint32_t kMsrRaplUnit = 0x606, kMsrPkgEnergy = 0x611, kMsrPkgPowerLimit = 0x610, kMsrPkgThermStatus = 0x1B1, kMsrTempTarget = 0x1A2;
 constexpr uint32_t kMsrHwpCaps = 0x771, kMsrHwpRequest = 0x774;
-constexpr unsigned kMaxCpus = 64;
 
 volatile uint32_t *gXcpmHwpEnabled;
 bool gCpuOk;
@@ -78,16 +81,14 @@ IOMemoryMap *gMchMap;
 volatile uint32_t *gMchPl;  // MCHBAR + 0x59A0
 uint64_t gMchOriginal;
 bool gMchSaved;
-using CpuToProcessorFn = void *(*)(int);
-using ThreadBindFn = void *(*)(void *);
+// osfmk/i386/mp.c: queues the call on every cpu in the mask and, with mode NOSYNC (2), returns without waiting
+using MpCpusCallFn = uint32_t (*)(uint64_t cpus, int mode, void (*func)(void *), void *arg);
 
-int gHwpApplied, gPlApplied, gHwpCheck = 60, gEppApplied = -1;
-uint32_t gRewrites, gHwpPasses, gHwpLastPass, gBindMisses;
-CpuToProcessorFn gCpuToProcessor;
-ThreadBindFn gThreadBind;
-volatile int *gRealNcpus;
-void *const *gCpuDataPtr;
-bool gUseBind;
+int gPlApplied, gHwpCheck = 60;
+MpCpusCallFn gMpCpusCall;
+const volatile uint32_t *gRealNcpus;
+LcpState gState;  // static: the per-cpu callbacks run on other cpus, possibly late
+char gPassText[96] = "no per-cpu calls yet";
 IOACPIPlatformDevice *gGzfd;
 int gFanApplied, gFanRpm1, gFanRpm2, gFanState = -1, gFanHot, gFanCool, gFanRescue, gCurveTouched;
 unsigned gTicks;
@@ -95,6 +96,7 @@ int gSched = 1, gSchedApplied;
 uint64_t gMaskFav, gMaskP, gMaskE;
 volatile uint64_t *gPsetPreferred, *gPsetMigration;
 const char *gSchedWhy = "starting";
+uint64_t gSchedMissing;
 const uint8_t *gChooseProc;
 void **gPsetArray;
 uint8_t gCurveNow[10], gCurveBoot[10], gCurveWant[10];
@@ -119,36 +121,31 @@ bool arrowLake() {
     return family == 6 && (model == 0xC5 || model == 0xC6);
 }
 
-struct HwpPass { int epp; uint32_t changed; };
-volatile uint8_t gHighest[64];  // HWP highest per cpu number, filled by hwpPerCpu (or highestPerCpu with hwp=0)
-
-// Preemptible per-CPU MSR pass via thread_bind; avoids global interrupt-off IPI barriers.
-void runOnAllCpus(void (*fn)(void *), void *arg) {
-    if (!gUseBind) {
-        mp_rendezvous_no_intrs(fn, arg);
-        return;
-    }
-    int ncpus = *gRealNcpus;
-    if (ncpus < 1) ncpus = 1;
-    if (ncpus > (int)kMaxCpus) ncpus = (int)kMaxCpus;
-    for (int c = 0; c < ncpus; ++c) {
-        if (gCpuDataPtr && !gCpuDataPtr[c]) continue;
-        void *proc = gCpuToProcessor(c);
-        if (!proc) continue;
-        gThreadBind(proc);
-        for (int tries = 0; tries < 10 && cpu_number() != c; ++tries) IOSleep(1);
-        if (cpu_number() == c) fn(arg);
-        else gBindMisses++;
-    }
-    gThreadBind(nullptr);
-}
-
-void highestPerCpu(void *) {
+// every pass runs on the cpu itself with interrupts off (see lcp_logic.h): a few MSR accesses, then its bit in `done`
+void hwpPerCpu(void *arg) {
+    auto *st = static_cast<LcpState *>(arg);
+    int cpu = cpu_number();
+    if (cpu < 0 || cpu >= LCP_MAX_CPUS) return;
+    LcpSlot *slot = &st->slot[cpu];
     bool ok = false;
     uint64_t caps = rdmsr64(kMsrHwpCaps, &ok);
-    int cpu = cpu_number();
-    if (ok && cpu >= 0 && cpu < 64) gHighest[cpu] = (uint8_t)(caps & 0xFF);
+    if (ok) {
+        uint64_t highest = caps & 0xFF, lowest = (caps >> 24) & 0xFF;
+        slot->highest = (uint8_t)highest;
+        slot->ok = 1;
+        if (st->pass.kind == LCP_KIND_HWP) {
+            uint64_t want = lowest | (highest << 8) | ((uint64_t)(st->pass.epp & 0xFF) << 24);  // desired 0 = autonomous
+            uint64_t cur = rdmsr64(kMsrHwpRequest, &ok);
+            if (ok && (cur & 0xFFFFFFFFULL) != want) {
+                wrmsr64(kMsrHwpRequest, (cur & ~0xFFFFFFFFULL & ~(1ULL << 42)) | want);
+                slot->changed++;
+            }
+        }
+    }
+    lcp_pass_mark(&st->pass, cpu);  // also when a read failed: a slow answer and no answer are different things
 }
+
+uint32_t queuePass(uint64_t mask, LcpState *st) { return gMpCpusCall(mask, LCP_NOSYNC, hwpPerCpu, st); }
 
 // true if the 0x400 bytes after p contain "8b <modrm> <disp32>" for this displacement (any register)
 bool readsDisp(const uint8_t *p, uint32_t disp) {
@@ -167,15 +164,19 @@ bool schedSetup() {
     uint64_t recommended = *reinterpret_cast<volatile uint64_t *>(pset + 0x30), seen = 0;
     uint8_t top = 0;
     for (int c = 0; c < 64; c++) {
-        if (gHighest[c]) seen |= 1ULL << c;
-        top = gHighest[c] > top ? gHighest[c] : top;
+        if (gState.slot[c].highest) seen |= 1ULL << c;
+        top = gState.slot[c].highest > top ? gState.slot[c].highest : top;
     }
-    if (!recommended || (seen & recommended) != recommended) { gSchedWhy = "waiting for all cpus"; return false; }
+    if (!recommended || (seen & recommended) != recommended) {
+        gSchedWhy = "waiting for all cpus";
+        gSchedMissing = recommended & ~seen;
+        return false;
+    }
     gMaskFav = gMaskP = gMaskE = 0;
     for (int c = 0; c < 64; c++) {
         if (!(recommended >> c & 1)) continue;
-        if (gHighest[c] >= 80) gMaskP |= 1ULL << c; else gMaskE |= 1ULL << c;
-        if (gHighest[c] == top) gMaskFav |= 1ULL << c;
+        if (gState.slot[c].highest >= 80) gMaskP |= 1ULL << c; else gMaskE |= 1ULL << c;
+        if (gState.slot[c].highest == top) gMaskFav |= 1ULL << c;
     }
     if (!readsDisp(gChooseProc, 0x8a0) || !readsDisp(gChooseProc, 0x8a8)) {
         gSchedWhy = "choose_processor_smt does not read pset +0x8a0/+0x8a8 on this build";
@@ -197,23 +198,6 @@ bool schedSetup() {
     return true;
 }
 bool gSchedSetupDone;
-
-// runs on each CPU via runOnAllCpus (preemptible thread_bind, or mp_rendezvous_no_intrs fallback)
-void hwpPerCpu(void *arg) {
-    auto *p = static_cast<HwpPass *>(arg);
-    bool ok = false;
-    uint64_t caps = rdmsr64(kMsrHwpCaps, &ok);
-    if (!ok) return;
-    uint64_t highest = caps & 0xFF, lowest = (caps >> 24) & 0xFF;
-    int cpu = cpu_number();
-    if (cpu >= 0 && cpu < 64) gHighest[cpu] = (uint8_t)highest;
-    uint64_t want = lowest | (highest << 8) | ((uint64_t)(p->epp & 0xFF) << 24);  // desired 0 = autonomous
-    uint64_t cur = rdmsr64(kMsrHwpRequest, &ok);
-    if (ok && (cur & 0xFFFFFFFFULL) != want) {
-        wrmsr64(kMsrHwpRequest, (cur & ~0xFFFFFFFFULL & ~(1ULL << 42)) | want);
-        __atomic_fetch_add(&p->changed, 1, __ATOMIC_RELAXED);
-    }
-}
 
 bool mapMchbar() {
     if (gMchPl) return true;
@@ -395,12 +379,53 @@ void fan(int temp) {
     if (wmae(0x11, 0x04030002, 0, &v)) gFanRpm2 = (int)v;
 }
 
+// "waiting for 1 of 24 cpus since 90 s" while a pass is out, so a cpu that does not answer shows in the status
+void passText() {
+    const LcpPass *p = &gState.pass;
+    uint32_t missing = lcp_pass_missing(p), beyond = lcp_cpus_beyond(gRealNcpus ? *gRealNcpus : 0);
+    if (!gCpuOk)
+        snprintf(gPassText, sizeof(gPassText), "off");
+    else if (!gMpCpusCall)
+        snprintf(gPassText, sizeof(gPassText), "no per-cpu calls: _mp_cpus_call not found");
+    else if (missing)
+        snprintf(gPassText, sizeof(gPassText), "waiting for %u of %u cpus since %u s", missing, p->queued, lcp_pass_waiting(p, gTicks));
+    else if (beyond)
+        snprintf(gPassText, sizeof(gPassText), "async, %u cpus above %d not reached", beyond, LCP_MAX_CPUS);
+    else
+        snprintf(gPassText, sizeof(gPassText), "async");
+}
+
+int schedLook(void *) { return schedSetup(); }
+
 void tick(thread_call_param_t, thread_call_param_t) {
-    if (!gSchedSetupDone && gCpuOk && gTicks >= 2) {
-        if (!gHwp) runOnAllCpus(highestPerCpu, nullptr);
-        gSchedSetupDone = schedSetup();
+    bool fanDue = gTicks++ % 5 == 0;
+    bool hwpOn = gHwp && gXcpmHwpEnabled;
+    // per-cpu passes (HWP requests, and the capabilities the scheduler setup needs): queued, never waited for
+    LcpIn in = {};
+    in.tick = gTicks;
+    in.ncpus = gRealNcpus ? *gRealNcpus : 0;
+    in.cpuOk = gCpuOk;
+    in.canQueue = gMpCpusCall != nullptr;
+    in.hwp = hwpOn;
+    in.sched = gSched;
+    in.schedDone = gSchedSetupDone;
+    in.xcpmFlag = hwpOn ? (int)*gXcpmHwpEnabled : 0;
+    in.epp = gEpp;
+    in.check = gHwpCheck;
+    lcp_step(&gState, &in, queuePass);
+    switch (lcp_sched_poll(&gState, gSched, gCpuOk, gSchedSetupDone, gTicks, schedLook, nullptr)) {
+    case LCP_SCHED_DONE:
+        gSchedSetupDone = true;
+        break;
+    case LCP_SCHED_GAVE_UP:
+        gSchedSetupDone = true;
+        gSchedWhy = "gave up: no HWP range from all recommended cpus (or the recommended mask is empty)";
+        SYSLOG("lcp", "sched off after %d tries, cpus 0x%llx did not report", LCP_SCHED_TRIES, (unsigned long long)gSchedMissing);
+        break;
+    default:
+        break;
     }
-    if (gTicks++ % 5 == 0) fan(pkgTempC());
+    if (fanDue) fan(pkgTempC());
     // sched
     if (gPsetPreferred) {
         if (gSched) {
@@ -413,26 +438,14 @@ void tick(thread_call_param_t, thread_call_param_t) {
             gSchedApplied = 0;
         }
     }
-    // hwp
-    if (gHwp && gXcpmHwpEnabled) {
-        // run a pass only when something can have changed (I-116):
-        // the first ten ticks, XCPM's flag back on, a new EPP, or every hwpcheck seconds
-        bool due = !gHwpApplied || gTicks <= 10 || *gXcpmHwpEnabled || gEpp != gEppApplied ||
-                   (gHwpCheck > 0 && gTicks - gHwpLastPass >= (uint32_t)gHwpCheck);
+    // hwp: XCPM's flag is cleared every tick; the pass above saw it first
+    if (hwpOn) {
         *gXcpmHwpEnabled = 0;
-        if (due) {
-            HwpPass p{gEpp, 0};
-            runOnAllCpus(hwpPerCpu, &p);
-            gRewrites += p.changed;
-            gHwpPasses++;
-            gEppApplied = p.epp;
-            gHwpLastPass = gTicks;
-        }
-        gHwpApplied = 1;
-    } else if (!gHwp && gHwpApplied && gXcpmHwpEnabled) {
+    } else if (!gHwp && gState.hwpApplied && gXcpmHwpEnabled) {
         *gXcpmHwpEnabled = 1;  // XCPM takes the request back at its next p-state change
-        gHwpApplied = 0;
+        gState.hwpApplied = 0;
     }
+    passText();
     // package power over the last tick, from the energy counter
     int temp = pkgTempC();
     uint64_t unit = rdmsr64(kMsrRaplUnit), nowAbs, ns;
@@ -489,11 +502,11 @@ void tick(thread_call_param_t, thread_call_param_t) {
     }
     if (strncmp(gStatus, "MCHBAR power limit locked", 25) != 0)
         snprintf(gStatus, sizeof(gStatus),
-                 "cpu %s, xcpm hwp flag %s, hwp %d (%s, rewrites %u, passes %u, miss %u, check %d s), pl %d (guard %d, cap %d W, steps %u), epp %d, pkg %d C %d W, "
+                 "cpu %s, xcpm hwp flag %s, hwp %d (%s, rewrites %u, passes %u, check %d s), pl %d (guard %d, cap %d W, steps %u), epp %d, pkg %d C %d W, "
                  "mchbar %s, "
                  "fan mode %d%s, power mode 0x%x%s, full speed %s (%d / %d rpm), sched %d (%s, favoured 0x%llx, avoid 0x%llx)",
                  gCpuOk ? "arrow lake" : "unsupported", gXcpmHwpEnabled ? (*gXcpmHwpEnabled ? "1" : "0") : "missing",
-                 gHwpApplied, gUseBind ? "bind" : "rv", gRewrites, gHwpPasses, gBindMisses, gHwpCheck, gPlApplied, gGuard, gCapW, gHolds, gEpp, temp, gPkgW,
+                 gState.hwpApplied, gPassText, gState.rewrites, gState.passes, gHwpCheck, gPlApplied, gGuard, gCapW, gHolds, gEpp, temp, gPkgW,
                  gMchPl ? "mapped" : "not mapped", gFan, gFanRescue ? " (hot: full)" : "", gPowerMode,
                  (gFan && gPowerMode >= 0 && gPowerMode != 0xFF) ? " (custom needs AC)" : "",
                  gFanState < 0 ? "unknown" : (gFanState ? "on" : "off"), gFanRpm1,
@@ -516,7 +529,7 @@ int sysctlInt(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *
     } else if (v != 0 && v != 1) {
         return EINVAL;
     }
-    if (arg1 == &gHwp && v && !gXcpmHwpEnabled) return ENOTSUP;
+    if (arg1 == &gHwp && v && (!gXcpmHwpEnabled || !gMpCpusCall)) return ENOTSUP;
     if (!gCpuOk && v && arg1 != &gEpp && arg1 != &gFan && arg1 != &gHwpCheck) return ENOTSUP;
     *static_cast<int *>(arg1) = v;
     return 0;
@@ -555,6 +568,7 @@ void pluginStart() {
     if (checkKernelArgument("-legioncpunopl")) gPl = 0;
     if (checkKernelArgument("-legioncpunofan")) gFan = 0;
     if (checkKernelArgument("-legioncpunosched") || !gCpuOk) gSched = 0;
+    gState.eppApplied = -1;
     SYSLOG("lcp", "start, cpu %s", gCpuOk ? "Arrow Lake" : "not Arrow Lake: switches stay off");
     sysctl_register_oid(&sysctl__debug_legioncpu);
     sysctl_register_oid(&sysctl__debug_legioncpu_hwp);
@@ -576,16 +590,18 @@ void pluginStart() {
             patcher.clearError();
             gPsetArray = reinterpret_cast<void **>(patcher.solveSymbol(KernelPatcher::KernelID, "_pset_array"));
             patcher.clearError();
-            gCpuToProcessor = reinterpret_cast<CpuToProcessorFn>(patcher.solveSymbol(KernelPatcher::KernelID, "_cpu_to_processor"));
+            gMpCpusCall = reinterpret_cast<MpCpusCallFn>(patcher.solveSymbol(KernelPatcher::KernelID, "_mp_cpus_call"));
             patcher.clearError();
-            gThreadBind = reinterpret_cast<ThreadBindFn>(patcher.solveSymbol(KernelPatcher::KernelID, "_thread_bind"));
+            gRealNcpus = reinterpret_cast<const volatile uint32_t *>(patcher.solveSymbol(KernelPatcher::KernelID, "_real_ncpus"));
             patcher.clearError();
-            gRealNcpus = reinterpret_cast<volatile int *>(patcher.solveSymbol(KernelPatcher::KernelID, "_real_ncpus"));
-            patcher.clearError();
-            gCpuDataPtr = reinterpret_cast<void *const *>(patcher.solveSymbol(KernelPatcher::KernelID, "_cpu_data_ptr"));
-            patcher.clearError();
-            gUseBind = (gCpuToProcessor != nullptr && gThreadBind != nullptr && gRealNcpus != nullptr);
-            SYSLOG("lcp", "per-cpu pass mode: %s", gUseBind ? "thread_bind" : "mp_rendezvous_no_intrs");
+            if (gMpCpusCall) {
+                SYSLOG("lcp", "per-cpu passes: mp_cpus_call, queued and not waited for");
+            } else {
+                // without it there is no way to reach another cpu that cannot stop the machine: no per-cpu work at all
+                SYSLOG("lcp", "_mp_cpus_call not found: hwp and sched stay off");
+                gHwp = 0;
+                gSchedWhy = "needs _mp_cpus_call, not found";
+            }
         }
         gTick = thread_call_allocate(tick, nullptr);
         uint64_t deadline;

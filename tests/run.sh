@@ -1,0 +1,32 @@
+#!/bin/bash
+# <wtl> project: legioncpupower | file: tests/run.sh | author: watchthelight </wtl>
+# Host tests, no Mac needed: bash tests/run.sh   (LCP_CC=clang by default; needs bash and a C compiler)
+# 1. tests/test_logic.c: the per-CPU pass driver and the other plain C logic in src/lcp_logic.h against a fake machine.
+# 2. Static checks that keep the kext sources from going back to the all-core stop.
+set -u
+cd "$(dirname "$0")/.."
+CC=${LCP_CC:-clang}
+fail=0
+if ! command -v "$CC" >/dev/null 2>&1; then echo "FAIL: compiler '$CC' not found (put clang on PATH or set LCP_CC)"; exit 1; fi
+T=$(mktemp -d "${TMPDIR:-/tmp}/lcptest.XXXXXX") || { echo "FAIL: cannot make a temp dir in ${TMPDIR:-/tmp}"; exit 1; }
+# the temp dir holds plain files and one flat bin/ folder
+trap 'rm -f "$T"/* "$T"/bin/* 2>/dev/null; rmdir "$T/bin" "$T" 2>/dev/null' EXIT
+
+$CC -std=gnu11 -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=undefined -o "$T/test_logic" tests/test_logic.c \
+  && "$T/test_logic" || { echo "FAIL: tests/test_logic.c"; fail=1; }
+
+check() {  # check <description> <command...>: the command must succeed
+  local d=$1; shift
+  if "$@" >/dev/null 2>&1; then echo "ok: $d"; else echo "FAIL: $d"; fail=1; fi
+}
+absent() { ! grep -nE "$1" "${@:2}"; }
+
+# no call that stops every CPU or binds a thread, in the kext
+check "no rendezvous or thread_bind in src/" absent 'mp_rendezvous|thread_bind' src/LegionCpuPower.cpp src/lcp_logic.h
+check "kext queues its passes through lcp_step" grep -q 'lcp_step(&gState' src/LegionCpuPower.cpp
+check "kext resolves _mp_cpus_call at load" grep -q '"_mp_cpus_call"' src/LegionCpuPower.cpp
+check "kext does not link _mp_cpus_call (Private KPI)" absent '^\s*(extern )?[a-z_ ]*\bmp_cpus_call\s*\(' src/LegionCpuPower.cpp
+check "give-up status text names both causes" grep -q "or the recommended mask is empty" src/LegionCpuPower.cpp
+check "the call mode is NOSYNC (2)" grep -q 'define LCP_NOSYNC 2' src/lcp_logic.h
+
+exit $fail
