@@ -170,6 +170,11 @@ Command Line Tools only, no Xcode project.
 [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md) has the measurements, the XCPM disassembly that showed where the request is
 built, and why the plugin turns XCPM's HWP path off instead of patching it.
 
+## Credits
+
+- [KSLengYu](https://github.com/KSLengYu): found that 0.4.2 can still panic, and wrote the version that visits one core at a time ([pull request 3](https://github.com/watchthelight-labs/WTLLegionCpuPower/pull/3)).
+- [Zephyr-Lyu](https://github.com/Zephyr-Lyu): boot-args for desktops and a wake path, tested on a Core Ultra 7 265K ([pull request 2](https://github.com/watchthelight-labs/WTLLegionCpuPower/pull/2)).
+
 ## Licence
 
 ISC, see [LICENSE](LICENSE). Uses [Lilu](https://github.com/acidanthera/Lilu) (BSD-3-Clause) at build and run time.
