@@ -3,7 +3,7 @@
 // LegionCpuPower: lets the Core Ultra 9 275HX (Arrow Lake-HX) in the Legion 5 15IAX10 run at its real clocks and power
 // under macOS 26.
 //
-// Three switches, all on at boot (boot-args -legioncpunohwp / -legioncpunopl / -legioncpunofan turn one off) and switchable at
+// Three switches, all on at boot (boot-args -legioncpunohwp / -legioncpunopl / -legioncpunoguard / -legioncpunofan / -legioncpunosched turn one off) and switchable at
 // runtime (sudo sysctl -w debug.legioncpu.<name>=0|1):
 //
 // hwp  XCPM writes IA32_HWP_REQUEST (0x774) with min/max in 100 MHz ratios (max 54 = 5.4 GHz from MSR 0x1AD). On Arrow
@@ -47,10 +47,14 @@
 #include <Headers/plugin_start.hpp>
 #include <Headers/kern_api.hpp>
 #include <Headers/kern_util.hpp>
+#include <Headers/kern_version.hpp>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOMessage.h>
+#include <IOKit/IONotifier.h>
 #include <IOKit/acpi/IOACPIPlatformDevice.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <kern/clock.h>
 #include <kern/thread_call.h>
 #include <sys/sysctl.h>
@@ -64,7 +68,7 @@ int rdmsr_carefully(uint32_t msr, uint32_t *lo, uint32_t *hi);
 namespace {
 
 constexpr uint32_t kMsrRaplUnit = 0x606, kMsrPkgEnergy = 0x611, kMsrPkgPowerLimit = 0x610, kMsrPkgThermStatus = 0x1B1, kMsrTempTarget = 0x1A2;
-constexpr uint32_t kMsrHwpCaps = 0x771, kMsrHwpRequest = 0x774;
+constexpr uint32_t kMsrPmEnable = 0x770, kMsrHwpCaps = 0x771, kMsrHwpRequest = 0x774;
 constexpr unsigned kMaxCpus = 64;
 
 volatile uint32_t *gXcpmHwpEnabled;
@@ -78,9 +82,11 @@ IOMemoryMap *gMchMap;
 volatile uint32_t *gMchPl;  // MCHBAR + 0x59A0
 uint64_t gMchOriginal;
 bool gMchSaved;
-int gHwpApplied, gPlApplied, gHwpCheck = 60, gEppApplied = -1;
+int gHwpApplied, gPlApplied, gHwpCheck = 60, gEppApplied = -1, gWakePending;
 uint32_t gRewrites, gHwpPasses, gHwpLastPass;
 IOACPIPlatformDevice *gGzfd;
+bool gGzfdAbsent;
+uint8_t gGzfdMisses;
 int gFanApplied, gFanRpm1, gFanRpm2, gFanState = -1, gFanHot, gFanCool, gFanRescue, gCurveTouched;
 unsigned gTicks;
 int gSched = 1, gSchedApplied;
@@ -111,7 +117,7 @@ bool arrowLake() {
     return family == 6 && (model == 0xC5 || model == 0xC6);
 }
 
-struct HwpPass { int epp; uint32_t changed; };
+struct HwpPass { int epp; uint32_t changed; uint32_t reEnabled; };
 volatile uint8_t gHighest[64];  // HWP highest per cpu number, filled by hwpPerCpu (or highestPerCpu with hwp=0)
 
 void highestPerCpu(void *) {
@@ -172,6 +178,15 @@ bool gSchedSetupDone;
 // runs on every CPU with interrupts off
 void hwpPerCpu(void *arg) {
     auto *p = static_cast<HwpPass *>(arg);
+    bool pmOk = false;
+    uint64_t pm = rdmsr64(kMsrPmEnable, &pmOk);
+    if (!pmOk) return;
+    if (!(pm & 1ULL)) {
+        wrmsr64(kMsrPmEnable, 1ULL);
+        pm = rdmsr64(kMsrPmEnable, &pmOk);
+        if (!pmOk || !(pm & 1ULL)) return;
+        __atomic_fetch_add(&p->reEnabled, 1, __ATOMIC_RELAXED);
+    }
     bool ok = false;
     uint64_t caps = rdmsr64(kMsrHwpCaps, &ok);
     if (!ok) return;
@@ -180,7 +195,7 @@ void hwpPerCpu(void *arg) {
     if (cpu >= 0 && cpu < 64) gHighest[cpu] = (uint8_t)highest;
     uint64_t want = lowest | (highest << 8) | ((uint64_t)(p->epp & 0xFF) << 24);  // desired 0 = autonomous
     uint64_t cur = rdmsr64(kMsrHwpRequest, &ok);
-    if (ok && (cur & 0xFFFFFFFFULL) != want) {
+    if (ok && ((cur & 0xFFFFFFFFULL) != want || (cur & (1ULL << 42)))) {
         wrmsr64(kMsrHwpRequest, (cur & ~0xFFFFFFFFULL & ~(1ULL << 42)) | want);
         __atomic_fetch_add(&p->changed, 1, __ATOMIC_RELAXED);
     }
@@ -231,12 +246,25 @@ int pkgTempC() {
     return (int)((tt >> 16) & 0xFF) - (int)((ts >> 16) & 0x7F);
 }
 
+bool ensureGzfd() {
+    if (gGzfd) return true;
+    if (gGzfdAbsent) return false;
+    IORegistryEntry *entry = IORegistryEntry::fromPath("IOACPIPlane:/_SB/GZFD");
+    gGzfd = OSDynamicCast(IOACPIPlatformDevice, entry);
+    if (!gGzfd) {
+        OSSafeReleaseNULL(entry);
+        if (++gGzfdMisses >= 3) {
+            gGzfdAbsent = true;
+            SYSLOG("lcp", "ACPI \\_SB.GZFD not found; skipping Legion fan control");
+        }
+        return false;
+    }
+    return true;
+}
+
 // \_SB.GZFD.<name>(0, method, buffer); the caller releases *result
 bool gzfd(const char *name, uint32_t method, const void *buf, unsigned len, OSObject **result) {
-    if (!gGzfd) {
-        gGzfd = OSDynamicCast(IOACPIPlatformDevice, IORegistryEntry::fromPath("IOACPIPlane:/_SB/GZFD"));
-        if (!gGzfd) return false;
-    }
+    if (!ensureGzfd()) return false;
     OSObject *params[3] = {OSNumber::withNumber(0ULL, 32), OSNumber::withNumber(method, 32), OSData::withBytes(buf, len)};
     IOReturn r = (params[0] && params[1] && params[2]) ? gGzfd->evaluateObject(name, result, params, 3)
                                                        : kIOReturnNoMemory;
@@ -294,6 +322,7 @@ bool wmaa(uint32_t method, uint32_t arg, uint32_t *out) {
 }
 
 void fan(int temp) {
+    if (!ensureGzfd()) { gFanState = -1; return; }
     uint32_t v = 0;
     if (wmaa(0x2D, 0, &v)) gPowerMode = (int)v;
     // a mode change notifies NPCF and the GPU; during the NVIDIA driver's display bring-up it kept the framebuffer
@@ -371,7 +400,8 @@ void tick(thread_call_param_t, thread_call_param_t) {
         if (!gHwp) mp_rendezvous_no_intrs(highestPerCpu, nullptr);
         gSchedSetupDone = schedSetup();
     }
-    if (gTicks++ % 5 == 0) fan(pkgTempC());
+    int temp = pkgTempC();
+    if (gTicks++ % 5 == 0 && !gGzfdAbsent) fan(temp);
     // sched
     if (gPsetPreferred) {
         if (gSched) {
@@ -384,20 +414,26 @@ void tick(thread_call_param_t, thread_call_param_t) {
             gSchedApplied = 0;
         }
     }
+    bool wake = __atomic_exchange_n(&gWakePending, 0, __ATOMIC_ACQ_REL) != 0;
+    if (wake) gLastEnergyTime = 0;  // avoid bogus RAPL delta after S3 counter reset
     // hwp
     if (gHwp && gXcpmHwpEnabled) {
         // a pass stops every CPU with interrupts off, so run one only when something can have changed (I-116):
-        // the first ten ticks, XCPM's flag back on, a new EPP, or every hwpcheck seconds
-        bool due = !gHwpApplied || gTicks <= 10 || *gXcpmHwpEnabled || gEpp != gEppApplied ||
+        // the first ten ticks, after system wake, XCPM's flag back on, a new EPP, or every hwpcheck seconds
+        bool due = !gHwpApplied || gTicks <= 10 || wake || *gXcpmHwpEnabled || gEpp != gEppApplied ||
                    (gHwpCheck > 0 && gTicks - gHwpLastPass >= (uint32_t)gHwpCheck);
         *gXcpmHwpEnabled = 0;
         if (due) {
-            HwpPass p{gEpp, 0};
+            HwpPass p{gEpp, 0, 0};
             mp_rendezvous_no_intrs(hwpPerCpu, &p);
             gRewrites += p.changed;
             gHwpPasses++;
             gEppApplied = p.epp;
             gHwpLastPass = gTicks;
+            if (wake) {
+                SYSLOG("lcp", "wake: HWP pass re-enabled %u cpu(s), rewrote %u request(s)",
+                       p.reEnabled, p.changed);
+            }
         }
         gHwpApplied = 1;
     } else if (!gHwp && gHwpApplied && gXcpmHwpEnabled) {
@@ -405,7 +441,6 @@ void tick(thread_call_param_t, thread_call_param_t) {
         gHwpApplied = 0;
     }
     // package power over the last tick, from the energy counter
-    int temp = pkgTempC();
     uint64_t unit = rdmsr64(kMsrRaplUnit), nowAbs, ns;
     uint32_t energy = (uint32_t)rdmsr64(kMsrPkgEnergy);
     clock_get_uptime(&nowAbs);
@@ -423,10 +458,12 @@ void tick(thread_call_param_t, thread_call_param_t) {
         gHotSeconds = temp >= 100 ? gHotSeconds + 1 : 0;
         if (gHotSeconds >= 60) {
             int from = gCapW ? gCapW : gPkgW;
-            gCapW = max(45, from - 10);
-            gHotSeconds = 0;
-            gHolds++;
-            SYSLOG("lcp", "package %d C for a minute at %d W: power limit capped at %d W", temp, gPkgW, gCapW);
+            if (from > 0) {
+                gCapW = max(45, from - 10);
+                gHotSeconds = 0;
+                gHolds++;
+                SYSLOG("lcp", "package %d C for a minute at %d W: power limit capped at %d W", temp, gPkgW, gCapW);
+            }
         }
         if (gCapW) {
             gCoolSeconds = (temp >= 0 && temp < 90) ? gCoolSeconds + 1 : 0;
@@ -524,8 +561,13 @@ void pluginStart() {
     if (!gCpuOk) gHwp = gPl = 0;
     if (checkKernelArgument("-legioncpunohwp")) gHwp = 0;
     if (checkKernelArgument("-legioncpunopl")) gPl = 0;
+    if (checkKernelArgument("-legioncpunoguard")) gGuard = 0;
     if (checkKernelArgument("-legioncpunofan")) gFan = 0;
     if (checkKernelArgument("-legioncpunosched") || !gCpuOk) gSched = 0;
+    int hwpCheckArg = gHwpCheck;
+    if (lilu_get_boot_args("legioncpuhwpcheck", &hwpCheckArg, sizeof(hwpCheckArg)) &&
+        hwpCheckArg >= 0 && hwpCheckArg <= 86400)
+        gHwpCheck = hwpCheckArg;
     SYSLOG("lcp", "start, cpu %s", gCpuOk ? "Arrow Lake" : "not Arrow Lake: switches stay off");
     sysctl_register_oid(&sysctl__debug_legioncpu);
     sysctl_register_oid(&sysctl__debug_legioncpu_hwp);
@@ -556,6 +598,67 @@ void pluginStart() {
 }
 
 }  // namespace
+
+#ifdef LILU_CUSTOM_IOKIT_INIT
+namespace {
+IOReturn sleepWakeHandler(void *, void *, UInt32 message, IOService *, void *, vm_size_t) {
+    if (message == kIOMessageSystemHasPoweredOn) {
+        __atomic_store_n(&gWakePending, 1, __ATOMIC_RELEASE);
+    }
+    return kIOReturnSuccess;
+}
+}  // namespace
+
+class EXPORT PRODUCT_NAME : public IOService {
+    OSDeclareDefaultStructors(PRODUCT_NAME)
+public:
+    IOService *probe(IOService *provider, SInt32 *score) override;
+    bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
+    void free() override;
+private:
+    IONotifier *sleepNotifier = nullptr;
+    void detachSleepNotifier();
+};
+
+OSDefineMetaClassAndStructors(PRODUCT_NAME, IOService)
+
+IOService *PRODUCT_NAME::probe(IOService *provider, SInt32 *score) {
+    setProperty("VersionInfo", kextVersion);
+    auto *service = IOService::probe(provider, score);
+    return ADDPR(startSuccess) ? service : nullptr;
+}
+
+bool PRODUCT_NAME::start(IOService *provider) {
+    if (!IOService::start(provider)) {
+        SYSLOG("lcp", "failed to start parent");
+        return false;
+    }
+    if (!ADDPR(startSuccess)) return false;
+    if (gCpuOk && !sleepNotifier && IOService::getPMRootDomain()) {
+        sleepNotifier = registerSleepWakeInterest(sleepWakeHandler, this, nullptr);
+        if (!sleepNotifier) SYSLOG("lcp", "failed to register sleep/wake interest");
+    }
+    return true;
+}
+
+void PRODUCT_NAME::detachSleepNotifier() {
+    if (sleepNotifier) {
+        sleepNotifier->remove();
+        sleepNotifier = nullptr;
+    }
+}
+
+void PRODUCT_NAME::stop(IOService *provider) {
+    detachSleepNotifier();
+    IOService::stop(provider);
+}
+
+void PRODUCT_NAME::free() {
+    detachSleepNotifier();
+    IOService::free();
+}
+#endif
 
 SYSCTL_NODE(_debug, OID_AUTO, legioncpu, CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, "LegionCpuPower");
 SYSCTL_PROC(_debug_legioncpu, OID_AUTO, hwp, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &gHwp, 0,
