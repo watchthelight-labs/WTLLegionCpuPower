@@ -3,8 +3,9 @@
 """cpuload.py <label> [threads] [seconds] [outdir]: runs spin on N threads and reads LegionCpuProbe while it runs.
 
 Prints and saves (outdir/<label>.json): throughput, package power from MSR 0x611 over the middle of the run, per-core
-actual ratio (0x198) and HWP request (0x774) split into P- and E-cores (0x771 highest >= 80 = P), limit reasons (0x64F),
-core and package temperatures (0x19C / 0x1B1 against TjMax in 0x1A2), and the MCHBAR power limit when the probe has it.
+actual ratio (0x198) and HWP request (0x774) split into P- and E-cores (0x771 highest >= 80 = P; only the HWP rule,
+the kext reads CPUID 0x1A first), limit reasons (0x64F), core and package temperatures (0x19C / 0x1B1 against TjMax in 0x1A2),
+and the MCHBAR power limit when the probe has it.
 The probe refreshes every 2 s, so the run should be at least 12 s. It reads one core per sample, so per_core lists every
 core it has seen with its age in ticks; the P and E summaries use only cores read in the last MAX_AGE ticks ("stale"
 counts the others)."""

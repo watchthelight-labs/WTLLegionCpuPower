@@ -83,7 +83,9 @@ protection stays in charge. Set `debug.legioncpu.guard=0` for benchmarks.
 **Scheduler preference (0.4.x).** macOS sees one performance level, so a single thread can land on an E-core. With
 `sched=1` the plugin writes the scheduler's two per-processor-set masks (the ones only Apple Silicon's Edge scheduler
 normally sets): preferred = the favoured P-cores (highest HWP value, cpus 10 and 22 here), avoid = the E-cores. It checks
-the structure offsets against the kernel's instructions first and stays off if anything differs. Measured with the spin
+the structure offsets against the kernel's instructions first and stays off if anything differs. Which core is a P-core
+or an E-core comes from CPUID leaf 0x1A (core type) on each core; if a core does not report one, the HWP highest value
+(80 or more is a P-core) decides, as in 0.4.x. The status log line says which source was used. Measured with the spin
 load: 1 thread +10-13 %, 4 threads +13 %, 8 threads +7 %, 24 threads +1 %. Status: it booted and measured fine on the
 15IAX10 (0.4.1), but one desktop freeze followed a session with it on; the freeze matches an NVIDIA driver bug that is
 not ours (a thread_call pileup), yet the scheduler path has not been run for long since, so treat `sched` as

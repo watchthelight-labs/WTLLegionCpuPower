@@ -42,6 +42,7 @@ typedef struct {
 typedef struct {
     uint8_t highest;             // HWP highest performance, kept from the last good read
     uint8_t ok;                  // the last pass read the capabilities
+    uint8_t ctype;               // CPUID leaf 0x1A core type (LCP_CTYPE_*), 0 when the cpu did not report one
     uint32_t changed;            // requests this cpu rewrote in the last pass
 } LcpSlot;
 
@@ -97,6 +98,35 @@ static inline void lcp_pass_begin(LcpPass *p, uint64_t mask, uint32_t kind, int 
     p->kind = kind;
     p->epp = epp;
     p->active = 1;
+}
+
+// P and E cores. CPUID leaf 0x1A EAX[31:24] names the core type of the cpu that runs it. A cpu without the leaf answers
+// with the data of its highest basic leaf, so maxLeaf (CPUID.0 EAX) has to be 0x1A or more before the byte means anything.
+#define LCP_CTYPE_ATOM 0x20
+#define LCP_CTYPE_CORE 0x40
+#define LCP_HWP_P_MIN 80         // old rule: HWP highest of 80 or more is a P-core
+#define LCP_SPLIT_HWP 0
+#define LCP_SPLIT_TYPE 1
+static inline uint8_t lcp_ctype(uint32_t maxLeaf, uint32_t eax1a) { return maxLeaf >= 0x1A ? (uint8_t)(eax1a >> 24) : 0; }
+
+// P and E masks of the cpus in `cpus`. By core type when every one of them reported a type and both types are there,
+// else by the HWP highest value (the rule of 0.4.x). Returns LCP_SPLIT_TYPE or LCP_SPLIT_HWP.
+static inline int lcp_split_cores(const LcpSlot *slot, uint64_t cpus, uint64_t *p, uint64_t *e) {
+    bool anyCore = false, anyAtom = false, typed = cpus != 0;
+    for (int c = 0; c < LCP_MAX_CPUS; c++) {
+        if (!(cpus >> c & 1)) continue;
+        if (slot[c].ctype == LCP_CTYPE_CORE) anyCore = true;
+        else if (slot[c].ctype == LCP_CTYPE_ATOM) anyAtom = true;
+        else typed = false;
+    }
+    typed = typed && anyCore && anyAtom;
+    *p = *e = 0;
+    for (int c = 0; c < LCP_MAX_CPUS; c++) {
+        if (!(cpus >> c & 1)) continue;
+        bool isP = typed ? slot[c].ctype == LCP_CTYPE_CORE : slot[c].highest >= LCP_HWP_P_MIN;
+        if (isP) *p |= 1ULL << c; else *e |= 1ULL << c;
+    }
+    return typed ? LCP_SPLIT_TYPE : LCP_SPLIT_HWP;
 }
 
 // is a HWP pass due: first start, the first ten ticks, XCPM's flag back on, a new EPP, or hwpcheck seconds since the last

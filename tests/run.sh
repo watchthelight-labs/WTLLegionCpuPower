@@ -31,6 +31,9 @@ check "give-up status text names both causes" grep -q "or the recommended mask i
 check "heat guard counts a window, not a run" grep -q 'lcp_heat_tick(&gHotBits' src/LegionCpuPower.cpp
 check "power limit value comes from lcp_pl_want" grep -q 'lcp_pl_want(raw, plOk' src/LegionCpuPower.cpp
 check "the call mode is NOSYNC (2)" grep -q 'define LCP_NOSYNC 2' src/lcp_logic.h
+check "kext reads the core type with lcp_ctype" grep -q 'slot->ctype = lcp_ctype(maxLeaf' src/LegionCpuPower.cpp
+check "scheduler setup splits cores with lcp_split_cores" grep -q 'lcp_split_cores(gState.slot' src/LegionCpuPower.cpp
+check "scheduler setup has no own HWP highest cut" absent 'highest >= 80' src/LegionCpuPower.cpp
 check "kext takes the curve through lcp_curve_parse" grep -q 'lcp_curve_parse(buf' src/LegionCpuPower.cpp
 
 # the apply script on a copy that reads a test settings file and logs the sysctl calls instead of making them

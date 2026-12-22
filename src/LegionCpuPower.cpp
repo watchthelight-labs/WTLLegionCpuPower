@@ -130,6 +130,10 @@ void hwpPerCpu(void *arg) {
     if (cpu < 0 || cpu >= LCP_MAX_CPUS) return;
     LcpSlot *slot = &st->slot[cpu];
     bool ok = false;
+    uint32_t a, b, c, d, maxLeaf;
+    asm volatile("cpuid" : "=a"(maxLeaf), "=b"(b), "=c"(c), "=d"(d) : "a"(0), "c"(0));
+    asm volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0x1A), "c"(0));
+    slot->ctype = lcp_ctype(maxLeaf, a);
     uint64_t caps = rdmsr64(kMsrHwpCaps, &ok);
     if (ok) {
         uint64_t highest = caps & 0xFF, lowest = (caps >> 24) & 0xFF;
@@ -158,7 +162,7 @@ bool readsDisp(const uint8_t *p, uint32_t disp) {
     return false;
 }
 
-// core types from HWP highest, then the pset fields, checked before use; false = try again next tick
+// core types from CPUID leaf 0x1A (HWP highest when a cpu does not report one), then the pset fields, checked before use; false = try again next tick
 bool schedSetup() {
     if (!gChooseProc || !gPsetArray) { gSchedWhy = "scheduler symbols missing"; return true; }
     auto *pset = static_cast<uint8_t *>(gPsetArray[0]);
@@ -174,12 +178,10 @@ bool schedSetup() {
         gSchedMissing = recommended & ~seen;
         return false;
     }
-    gMaskFav = gMaskP = gMaskE = 0;
-    for (int c = 0; c < 64; c++) {
-        if (!(recommended >> c & 1)) continue;
-        if (gState.slot[c].highest >= 80) gMaskP |= 1ULL << c; else gMaskE |= 1ULL << c;
-        if (gState.slot[c].highest == top) gMaskFav |= 1ULL << c;
-    }
+    gMaskFav = 0;
+    int split = lcp_split_cores(gState.slot, recommended, &gMaskP, &gMaskE);
+    for (int c = 0; c < 64; c++)
+        if ((recommended >> c & 1) && gState.slot[c].highest == top) gMaskFav |= 1ULL << c;
     if (!readsDisp(gChooseProc, 0x8a0) || !readsDisp(gChooseProc, 0x8a8)) {
         gSchedWhy = "choose_processor_smt does not read pset +0x8a0/+0x8a8 on this build";
         return true;
@@ -195,8 +197,8 @@ bool schedSetup() {
     gPsetPreferred = pref;
     gPsetMigration = mig;
     gSchedWhy = "ok";
-    SYSLOG("lcp", "sched: favoured 0x%llx P 0x%llx E 0x%llx", (unsigned long long)gMaskFav, (unsigned long long)gMaskP,
-           (unsigned long long)gMaskE);
+    SYSLOG("lcp", "sched: favoured 0x%llx P 0x%llx E 0x%llx (core types from %s)", (unsigned long long)gMaskFav,
+           (unsigned long long)gMaskP, (unsigned long long)gMaskE, split == LCP_SPLIT_TYPE ? "cpuid 0x1a" : "hwp highest");
     return true;
 }
 bool gSchedSetupDone;

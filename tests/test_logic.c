@@ -3,6 +3,7 @@
 // and the power limit value. Build and run with tests/run.sh.
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "../src/lcp_logic.h"
 
@@ -287,6 +288,122 @@ static void test_pl(void) {
     CHECK(lcp_pl_want(raw, true, 200, 3, &want) && (want & 0x7FFF) == 960 && ((want >> 32) & 0x7FFF) == 1344);
 }
 
+// ---- core types: P and E cores from CPUID leaf 0x1A, replayed over a saved MADT and CPUID set ----
+static int read_hex_bytes(const char *path, unsigned char *out, int max) {
+    FILE *f = fopen(path, "r");
+    char line[256];
+    int n = 0;
+    if (!f) { printf("FAIL cannot open %s\n", path); fails++; return -1; }
+    while (fgets(line, sizeof line, f)) {
+        if (line[0] == '#') continue;
+        for (char *p = line;;) {
+            char *end;
+            unsigned long v = strtoul(p, &end, 16);
+            if (end == p || n >= max) break;
+            out[n++] = (unsigned char)v;
+            p = end;
+        }
+    }
+    fclose(f);
+    return n;
+}
+
+// the enabled x2APIC entries of the MADT, in table order; returns how many
+static int madt_enabled_ids(const char *path, uint32_t *ids, int max) {
+    static unsigned char t[1024];
+    int len = read_hex_bytes(path, t, sizeof t), n = 0;
+    if (len < 44 || memcmp(t, "APIC", 4) != 0) { CHECK(!"MADT has the APIC signature"); return 0; }
+    unsigned sum = 0;
+    for (int i = 0; i < len; i++) sum += t[i];
+    CHECK((sum & 0xFF) == 0);
+    for (int off = 44; off + 2 <= len && t[off + 1] >= 2; off += t[off + 1]) {
+        if (t[off] != 9 || t[off + 1] != 16) continue;  // only processor x2APIC entries
+        uint32_t id, flags;
+        memcpy(&id, t + off + 4, 4); memcpy(&flags, t + off + 8, 4);
+        if (!(flags & 1) || id == 0xFFFFFFFFu) continue;  // disabled entry
+        if (n < max) ids[n] = id;
+        n++;
+    }
+    return n;
+}
+
+typedef struct { uint32_t apic, max, eax, highest; } CpuidRow;
+static int cpuid_rows(const char *path, CpuidRow *r, int max) {
+    FILE *f = fopen(path, "r");
+    char line[256];
+    int n = 0;
+    if (!f) { printf("FAIL cannot open %s\n", path); fails++; return 0; }
+    while (fgets(line, sizeof line, f))
+        if (line[0] != '#' && n < max && sscanf(line, "%u %x %x %u", &r[n].apic, &r[n].max, &r[n].eax, &r[n].highest) == 4) n++;
+    fclose(f);
+    return n;
+}
+
+// logical cpus in MADT order take the CPUID rows of their APIC id; the same decision the kext makes
+static int replay(const char *madt, const char *cpuid, int useType, uint64_t *p, uint64_t *e, uint32_t *ncpu) {
+    uint32_t ids[64] = {0};
+    CpuidRow rows[64];
+    LcpSlot slot[LCP_MAX_CPUS];
+    memset(slot, 0, sizeof slot);
+    int n = madt_enabled_ids(madt, ids, 64), m = cpuid_rows(cpuid, rows, 64);
+    CHECK(n == m && n > 0);
+    for (int i = 0; i < n && i < m; i++) {
+        CHECK(rows[i].apic == ids[i]);
+        slot[i].highest = (uint8_t)rows[i].highest;
+        slot[i].ctype = useType ? lcp_ctype(rows[i].max, rows[i].eax) : 0;
+    }
+    *ncpu = (uint32_t)n;
+    return lcp_split_cores(slot, lcp_cpu_mask((uint32_t)n), p, e);
+}
+
+static void test_core_types(void) {
+    uint64_t p, e;
+    uint32_t n;
+    // leaf 0x1A EAX[31:24]: 0x40 core, 0x20 atom, and nothing when the CPU has no such leaf
+    CHECK(lcp_ctype(0x20, 0x40000001) == LCP_CTYPE_CORE);
+    CHECK(lcp_ctype(0x20, 0x20000001) == LCP_CTYPE_ATOM);
+    CHECK(lcp_ctype(0x16, 0x16000000) == 0);       // below leaf 0x1A the CPU repeats its highest leaf: not a type
+    CHECK(lcp_ctype(0x20, 0) == 0);
+    // the 8P+16E part: P at logical 0, 1, 10-13, 22, 23, the layout Windows and macOS both report on the 275HX
+    int how = replay("tests/fixtures/madt-hybrid24.txt", "tests/fixtures/cpuid-hybrid24.txt", 1, &p, &e, &n);
+    CHECK(n == 24 && how == LCP_SPLIT_TYPE);
+    CHECK(p == 0xC03C03ULL && e == 0x3FC3FCULL);
+    // the same part with the old rule gives the same answer: the new rule changes nothing here
+    how = replay("tests/fixtures/madt-hybrid24.txt", "tests/fixtures/cpuid-hybrid24.txt", 0, &p, &e, &n);
+    CHECK(how == LCP_SPLIT_HWP && p == 0xC03C03ULL && e == 0x3FC3FCULL);
+    // a different order: the E cores come first in APIC id order, the P cores last
+    how = replay("tests/fixtures/madt-reversed24.txt", "tests/fixtures/cpuid-reversed24.txt", 1, &p, &e, &n);
+    CHECK(n == 24 && how == LCP_SPLIT_TYPE && p == 0xFF0000ULL && e == 0x00FFFFULL);
+    // here the P cores stay under 80, so the old rule cannot find them: only the type split gets the masks right
+    how = replay("tests/fixtures/madt-reversed24.txt", "tests/fixtures/cpuid-reversed24.txt", 0, &p, &e, &n);
+    CHECK(how == LCP_SPLIT_HWP && p == 0 && e == 0xFFFFFFULL);
+    // no hybrid cores: no types, so the old rule decides and every core is the same kind
+    how = replay("tests/fixtures/madt-plain12.txt", "tests/fixtures/cpuid-plain12.txt", 1, &p, &e, &n);
+    CHECK(n == 12 && how == LCP_SPLIT_HWP && p == 0xFFFULL && e == 0);
+    // known bad: one cpu did not report a type, so the types are not used at all
+    LcpSlot s[LCP_MAX_CPUS];
+    memset(s, 0, sizeof s);
+    for (int c = 0; c < 24; c++) { s[c].ctype = c < 8 ? LCP_CTYPE_CORE : LCP_CTYPE_ATOM; s[c].highest = c < 8 ? 86 : 65; }
+    CHECK(lcp_split_cores(s, lcp_cpu_mask(24), &p, &e) == LCP_SPLIT_TYPE && p == 0xFF && e == 0xFFFF00);
+    s[13].ctype = 0;
+    CHECK(lcp_split_cores(s, lcp_cpu_mask(24), &p, &e) == LCP_SPLIT_HWP && p == 0xFF && e == 0xFFFF00);
+    // known bad: a value that is neither core nor atom (a future type) also falls back
+    s[13].ctype = 0x10;
+    CHECK(lcp_split_cores(s, lcp_cpu_mask(24), &p, &e) == LCP_SPLIT_HWP);
+    // known bad: all cores report the same type, that is not a hybrid part
+    for (int c = 0; c < 24; c++) s[c].ctype = LCP_CTYPE_CORE;
+    CHECK(lcp_split_cores(s, lcp_cpu_mask(24), &p, &e) == LCP_SPLIT_HWP && p == 0xFF && e == 0xFFFF00);
+    // the type wins over the HWP value: P cores of a lower bin that stay under 80 are still P cores
+    for (int c = 0; c < 24; c++) { s[c].ctype = c < 8 ? LCP_CTYPE_CORE : LCP_CTYPE_ATOM; s[c].highest = c < 8 ? 76 : 65; }
+    CHECK(lcp_split_cores(s, lcp_cpu_mask(24), &p, &e) == LCP_SPLIT_TYPE && p == 0xFF && e == 0xFFFF00);
+    for (int c = 0; c < 24; c++) s[c].ctype = 0;
+    CHECK(lcp_split_cores(s, lcp_cpu_mask(24), &p, &e) == LCP_SPLIT_HWP && p == 0 && e == 0xFFFFFF);  // what the old rule did
+    // only the cpus in the mask count
+    for (int c = 0; c < 24; c++) { s[c].ctype = c < 8 ? LCP_CTYPE_CORE : LCP_CTYPE_ATOM; s[c].highest = c < 8 ? 86 : 65; }
+    s[20].ctype = 0;
+    CHECK(lcp_split_cores(s, lcp_cpu_mask(24) & ~(1ULL << 20), &p, &e) == LCP_SPLIT_TYPE && !(e >> 20 & 1));
+}
+
 int main(void) {
     test_all_answer();
     test_cpu_never_answers();
@@ -299,6 +416,7 @@ int main(void) {
     test_heat();
     test_curve();
     test_pl();
+    test_core_types();
     printf("%d checks, %d failed\n", checks, fails);
     return fails ? 1 : 0;
 }

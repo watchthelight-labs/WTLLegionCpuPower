@@ -22,6 +22,11 @@
   curve, and LegionFan limits its sliders to 1 to 10 and no longer traps on `nan` or `inf` in its settings file. "Load current" shows a point that the EC reports as 0 as 1 (the kext refuses 0).
   LegionFan was not built or run for this change.
 - The memory controller power limit is not written when reading MSR 0x610 fails (it would have been written as 0 W).
+- Scheduler setup: P-cores and E-cores are told apart by CPUID leaf 0x1A (core type), read on each core in the same
+  per-core pass. If any core reports no type, or only one type is seen, the old rule (HWP highest 80 or more is a
+  P-core) decides, so a part whose P-cores report a lower value is no longer taken for E-cores. The log line `sched:
+  favoured ...` names the source. A host test replays a made-up MADT and CPUID set shaped like the 8 P + 16 E layout.
+  Not run on hardware.
 - Host tests for the pass bookkeeping: `bash tests/run.sh`.
 
 ## 0.4.2 (2026-11-26)
