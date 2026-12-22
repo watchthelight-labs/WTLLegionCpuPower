@@ -133,7 +133,8 @@ On this EC both only take effect in Lenovo's Custom power mode, so modes 1-3 swi
 with 0xFF, on AC only) and auto puts the previous mode back. The plugin waits two minutes after boot before changing
 the power mode: the firmware notifies the GPU on a mode change, and doing that while the NVIDIA driver was bringing up
 the display left it without acceleration. In modes 2 and 3, 10 s at 95 C or more switches to full speed until the
-package has been below 80 C for a minute.
+package has been below 80 C for a minute. In the firmware's extreme mode a curve read always answers 1 to 10, so the
+plugin ignores a read like that and does not take it for the curve found at boot.
 
 Measured: full speed 5500-5700 rpm, the firmware curve 3300-4300 rpm at the same temperatures.
 

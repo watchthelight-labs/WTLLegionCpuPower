@@ -404,6 +404,19 @@ static void test_core_types(void) {
     CHECK(lcp_split_cores(s, lcp_cpu_mask(24) & ~(1ULL << 20), &p, &e) == LCP_SPLIT_TYPE && !(e >> 20 & 1));
 }
 
+static void test_curve_placeholder(void) {
+    uint8_t ladder[10] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, real[10] = {1, 2, 3, 4, 5, 6, 7, 8, 8, 8}, zero[10] = {0};
+    // extreme mode: the firmware answers 1..10 whatever the table holds, so the read says nothing
+    CHECK(!lcp_curve_read_real(ladder, LCP_MODE_EXTREME));
+    // the same bytes in custom mode are the table (the curve 1..10 is a valid curve)
+    CHECK(lcp_curve_read_real(ladder, LCP_MODE_CUSTOM));
+    CHECK(lcp_curve_read_real(ladder, 2) && lcp_curve_read_real(ladder, 3) && lcp_curve_read_real(ladder, -1));
+    // another table in extreme mode is not the placeholder, and an empty table is the old empty-table case
+    CHECK(lcp_curve_read_real(real, LCP_MODE_EXTREME));
+    CHECK(lcp_curve_read_real(zero, LCP_MODE_EXTREME));
+    CHECK(lcp_curve_read_real(real, LCP_MODE_CUSTOM));
+}
+
 int main(void) {
     test_all_answer();
     test_cpu_never_answers();
@@ -417,6 +430,7 @@ int main(void) {
     test_curve();
     test_pl();
     test_core_types();
+    test_curve_placeholder();
     printf("%d checks, %d failed\n", checks, fails);
     return fails ? 1 : 0;
 }

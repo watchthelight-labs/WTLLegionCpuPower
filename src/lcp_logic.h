@@ -205,6 +205,17 @@ static inline bool lcp_curve_ok(const uint8_t v[LCP_CURVE_POINTS]) {
         if (v[i] < LCP_CURVE_MIN || v[i] > LCP_CURVE_MAX) return false;
     return true;
 }
+// In extreme mode (WMAA 0x2D answers 0xE0) the firmware answers a table read with the fixed levels 1..10, whatever the EC
+// holds. Such a read is not the table: taking it for the boot curve would write 1..10 back later. In other modes 1..10
+// is an ordinary curve.
+#define LCP_MODE_CUSTOM 0xFF
+#define LCP_MODE_EXTREME 0xE0
+static inline bool lcp_curve_read_real(const uint8_t v[LCP_CURVE_POINTS], int powerMode) {
+    if (powerMode != LCP_MODE_EXTREME) return true;
+    for (int i = 0; i < LCP_CURVE_POINTS; i++)
+        if (v[i] != i + 1) return true;
+    return false;
+}
 // "a,b,..,j" with an optional newline at the end; false leaves out untouched
 static inline bool lcp_curve_parse(const char *p, uint8_t out[LCP_CURVE_POINTS]) {
     uint8_t v[LCP_CURVE_POINTS];

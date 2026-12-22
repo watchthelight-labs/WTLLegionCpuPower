@@ -332,7 +332,7 @@ void fan(int temp) {
     }
     if (!wmae(0x11, 0x04020000, 0, &v)) { gFanState = -1; return; }
     gFanState = (int)v;
-    gCurveNowOk = readCurve(gCurveNow);
+    gCurveNowOk = readCurve(gCurveNow) && lcp_curve_read_real(gCurveNow, gPowerMode);  // extreme mode answers 1..10
     if (gCurveNowOk && !gCurveBootOk) {
         memcpy(gCurveBoot, gCurveNow, 10);
         gCurveBootOk = true;

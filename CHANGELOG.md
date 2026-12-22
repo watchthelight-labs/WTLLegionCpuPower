@@ -27,6 +27,9 @@
   P-core) decides, so a part whose P-cores report a lower value is no longer taken for E-cores. The log line `sched:
   favoured ...` names the source. A host test replays a made-up MADT and CPUID set shaped like the 8 P + 16 E layout.
   Not run on hardware.
+- Fan curve: in extreme mode the firmware answers a table read with the fixed levels 1 to 10, whatever the EC holds. The
+  kext now ignores such a read (power mode 0xE0 and exactly 1,2,..,10). It used to keep it as the boot curve and write
+  it back when fan control was turned off again. Not run on hardware.
 - Host tests for the pass bookkeeping: `bash tests/run.sh`.
 
 ## 0.4.2 (2026-11-26)
