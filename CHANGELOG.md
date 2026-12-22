@@ -14,6 +14,9 @@
   core its timer runs on, keeps the last values of every core it has seen and publishes `CpuNN_Tick` for each. The
   table fills over time. `tools/cpuload.py` finds the cores from the property names and averages only cores read in the
   last 10 s. Not run on hardware.
+- Heat guard: it steps the power limit down when 30 of the last 60 seconds were at 100 C or more, not 60 in a row. The
+  cooler of the Legion 5 15IAX10 swings between 93 and 104 C, so the old counter was reset before it reached 60 and the
+  guard never stepped. `debug.legioncpu.status` shows `hot N of 60 s`.
 - Host tests for the pass bookkeeping: `bash tests/run.sh`.
 
 ## 0.4.2 (2026-11-26)

@@ -20,8 +20,8 @@
 //      Windows software raises it, nothing does under macOS. The CPU obeys the lower of it and MSR 0x610 (PL1 120 W,
 //      PL2 168 W, locked). With pl=1 this kext copies 0x610's PL1/PL2 fields into MCHBAR (unless MCHBAR is locked) and
 //      keeps them there; with pl=0 it puts the firmware's value back. Heat guard (debug.legioncpu.guard, default 1):
-//      a minute at 100 C or more caps PL1/PL2 at the measured package power minus 10 W (never below 45 W), and again
-//      after every further minute that hot; each 30 s below 90 C raises the cap 5 W until it reaches 0x610's limits.
+//      30 of the last 60 s at 100 C or more cap PL1/PL2 at the measured package power minus 10 W (never below 45 W),
+//      and again each time that happens; each 30 s below 90 C raises the cap 5 W until it reaches 0x610's limits.
 //      Thermal MSRs and TjMax are never touched, so the CPU's own throttling at TjMax stays in charge.
 //
 // fan  0 auto (the EC's own curve), 1 full speed, 2 custom curve (debug.legioncpu.fancurve), 3 low (the EC curve at
@@ -74,6 +74,7 @@ volatile uint32_t *gXcpmHwpEnabled;
 bool gCpuOk;
 int gHwp = 1, gPl = 1, gGuard = 1, gFan = 0, gEpp = 0x20, gHotSeconds, gCoolSeconds, gCapW, gPkgW = -1;
 uint32_t gHolds, gLastEnergy;
+uint64_t gHotBits;  // one bit per second of the last 60, set when the package was at 100 C or more
 uint64_t gLastEnergyTime;
 char gStatus[512] = "starting";
 thread_call_t gTick;
@@ -458,17 +459,19 @@ void tick(thread_call_param_t, thread_call_param_t) {
     }
     gLastEnergy = energy;
     gLastEnergyTime = nowAbs;
-    // heat guard: step the cap down after each minute at 100 C or more, back up 5 W per 30 s below 90 C
+    // heat guard: step the cap down when 30 of the last 60 s were at 100 C or more, back up 5 W per 30 s below 90 C
     if (!gPl || !gGuard) {
         gCapW = gHotSeconds = gCoolSeconds = 0;
+        gHotBits = 0;
     } else {
-        gHotSeconds = temp >= 100 ? gHotSeconds + 1 : 0;
-        if (gHotSeconds >= 60) {
+        // a window, not a run: the package swings between 93 and 104 C within seconds and is never hot 60 s in a row
+        if (lcp_heat_tick(&gHotBits, temp, &gHotSeconds)) {
             int from = gCapW ? gCapW : gPkgW;
             gCapW = max(45, from - 10);
             gHotSeconds = 0;
             gHolds++;
-            SYSLOG("lcp", "package %d C for a minute at %d W: power limit capped at %d W", temp, gPkgW, gCapW);
+            SYSLOG("lcp", "package at 100 C or more for %d of %d s (%d C, %d W now): power limit capped at %d W", LCP_HEAT_STEP,
+                   LCP_HEAT_WINDOW, temp, gPkgW, gCapW);
         }
         if (gCapW) {
             gCoolSeconds = (temp >= 0 && temp < 90) ? gCoolSeconds + 1 : 0;
@@ -502,11 +505,11 @@ void tick(thread_call_param_t, thread_call_param_t) {
     }
     if (strncmp(gStatus, "MCHBAR power limit locked", 25) != 0)
         snprintf(gStatus, sizeof(gStatus),
-                 "cpu %s, xcpm hwp flag %s, hwp %d (%s, rewrites %u, passes %u, check %d s), pl %d (guard %d, cap %d W, steps %u), epp %d, pkg %d C %d W, "
+                 "cpu %s, xcpm hwp flag %s, hwp %d (%s, rewrites %u, passes %u, check %d s), pl %d (guard %d, hot %d of 60 s, cap %d W, steps %u), epp %d, pkg %d C %d W, "
                  "mchbar %s, "
                  "fan mode %d%s, power mode 0x%x%s, full speed %s (%d / %d rpm), sched %d (%s, favoured 0x%llx, avoid 0x%llx)",
                  gCpuOk ? "arrow lake" : "unsupported", gXcpmHwpEnabled ? (*gXcpmHwpEnabled ? "1" : "0") : "missing",
-                 gState.hwpApplied, gPassText, gState.rewrites, gState.passes, gHwpCheck, gPlApplied, gGuard, gCapW, gHolds, gEpp, temp, gPkgW,
+                 gState.hwpApplied, gPassText, gState.rewrites, gState.passes, gHwpCheck, gPlApplied, gGuard, gHotSeconds, gCapW, gHolds, gEpp, temp, gPkgW,
                  gMchPl ? "mapped" : "not mapped", gFan, gFanRescue ? " (hot: full)" : "", gPowerMode,
                  (gFan && gPowerMode >= 0 && gPowerMode != 0xFF) ? " (custom needs AC)" : "",
                  gFanState < 0 ? "unknown" : (gFanState ? "on" : "off"), gFanRpm1,

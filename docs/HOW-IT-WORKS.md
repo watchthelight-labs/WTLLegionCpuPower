@@ -82,7 +82,8 @@ With both fixes, at boot: 1 thread 411-424 Mops/s (P-cores reach ratio 47), 24 t
 next limit on a laptop: the package reaches 100-104 C and the CPU's thermal throttling (TjMax 105 C with an offset of 2)
 lowers the clocks. The heat guard in the plugin is extra. The first version dropped to the firmware's 30 W after 30 s at
 100 C, which cut a Cinebench run in half; since 0.3.3 it steps the limit down from the measured package power, 10 W at
-a time with a 45 W floor, and back up 5 W per 30 s once the package is below 90 C.
+a time with a 45 W floor, and back up 5 W per 30 s once the package is below 90 C. It steps when 30 of the last 60 s were
+at 100 C or more; counting 60 in a row never fired on this cooler, which swings between 93 and 104 C.
 
 ## Things this does not do
 

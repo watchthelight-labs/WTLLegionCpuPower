@@ -28,6 +28,7 @@ check "kext queues its passes through lcp_step" grep -q 'lcp_step(&gState' src/L
 check "kext resolves _mp_cpus_call at load" grep -q '"_mp_cpus_call"' src/LegionCpuPower.cpp
 check "kext does not link _mp_cpus_call (Private KPI)" absent '^\s*(extern )?[a-z_ ]*\bmp_cpus_call\s*\(' src/LegionCpuPower.cpp
 check "give-up status text names both causes" grep -q "or the recommended mask is empty" src/LegionCpuPower.cpp
+check "heat guard counts a window, not a run" grep -q 'lcp_heat_tick(&gHotBits' src/LegionCpuPower.cpp
 check "the call mode is NOSYNC (2)" grep -q 'define LCP_NOSYNC 2' src/lcp_logic.h
 
 # tools/cpuload.py: cores read long ago are not averaged with fresh ones

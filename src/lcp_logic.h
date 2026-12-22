@@ -154,4 +154,16 @@ static inline int lcp_sched_poll(LcpState *s, int sched, int cpuOk, int done, ui
     return ++s->schedTries >= LCP_SCHED_TRIES ? LCP_SCHED_GAVE_UP : LCP_SCHED_RETRY;
 }
 
+// heat guard: one bit per second of the last 60, set when the package was at 100 C or more. True when LCP_HEAT_STEP of
+// them are set: the caller caps the power limit and the window starts empty again. *hot is the count before that.
+#define LCP_HEAT_WINDOW 60
+#define LCP_HEAT_STEP 30
+static inline bool lcp_heat_tick(uint64_t *bits, int tempC, int *hot) {
+    *bits = ((*bits << 1) | (tempC >= 100 ? 1u : 0u)) & ((1ULL << LCP_HEAT_WINDOW) - 1);
+    *hot = __builtin_popcountll(*bits);
+    if (*hot < LCP_HEAT_STEP) return false;
+    *bits = 0;
+    return true;
+}
+
 #endif

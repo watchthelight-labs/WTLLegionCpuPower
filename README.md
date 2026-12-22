@@ -47,7 +47,7 @@ throttling takes over before 120 W or 5.4 GHz is reached. Better cooling (a stan
 3. Reboot. Check it with `sysctl debug.legioncpu.status`:
 
 ```
-cpu arrow lake, xcpm hwp flag 0, hwp 1 (async, rewrites 24, passes 12, check 60 s), pl 1 (guard 1, cap 0 W, steps 0), epp 32, pkg 61 C 18 W, mchbar mapped, ...
+cpu arrow lake, xcpm hwp flag 0, hwp 1 (async, rewrites 24, passes 12, check 60 s), pl 1 (guard 1, hot 0 of 60 s, cap 0 W, steps 0), epp 32, pkg 61 C 18 W, mchbar mapped, ...
 ```
 
 If it says `MCHBAR power limit locked`, your firmware locked the copy and only the HWP fix applies.
@@ -74,8 +74,9 @@ Boot-args: `-legioncpunohwp`, `-legioncpunopl` and `-legioncpunosched` turn one 
 plugin. `-legioncpunofan` only sets the fan mode to auto, which is already the default at boot, so it changes nothing
 unless something sets a fan mode later.
 
-**Heat guard.** After a minute at 100 C or more, the plugin caps the power limit at the package power it measured minus
-10 W (never below 45 W), and again after every further minute that hot. Each 30 s below 90 C raises the cap by 5 W
+**Heat guard.** When 30 of the last 60 seconds were at 100 C or more, the plugin caps the power limit at the package
+power it measured minus 10 W (never below 45 W), and again each time that happens. A cooler that swings between 93 and
+104 C counts too; it does not have to stay hot for a full minute. Each 30 s below 90 C raises the cap by 5 W
 until it is back at the firmware's limits. It never touches TjMax or any thermal register; the CPU's own thermal
 protection stays in charge. Set `debug.legioncpu.guard=0` for benchmarks.
 

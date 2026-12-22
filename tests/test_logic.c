@@ -229,6 +229,35 @@ static void test_sched_setup(void) {
     CHECK(fakeCalls == 1);
 }
 
+static void test_heat(void) {
+    // the cooler swings 93 to 104 C: 60 in a row never happens, 30 of 60 does
+    uint64_t bits = 0; int hot = 0, steps = 0;
+    for (int t = 0; t < 600; t++)
+        if (lcp_heat_tick(&bits, (t % 3) ? 104 : 93, &hot)) steps++;
+    CHECK(steps >= 5);
+    // steady 99 C: never
+    bits = 0; steps = 0;
+    for (int t = 0; t < 600; t++) if (lcp_heat_tick(&bits, 99, &hot)) steps++;
+    CHECK(steps == 0 && hot == 0);
+    // 29 hot seconds then cool: no step; the 30th makes one
+    bits = 0; steps = 0;
+    for (int t = 0; t < 29; t++) if (lcp_heat_tick(&bits, 100, &hot)) steps++;
+    for (int t = 0; t < 31; t++) if (lcp_heat_tick(&bits, 80, &hot)) steps++;
+    CHECK(steps == 0);
+    bits = 0;
+    for (int t = 0; t < 29; t++) lcp_heat_tick(&bits, 100, &hot);
+    CHECK(lcp_heat_tick(&bits, 100, &hot) && hot == 30 && bits == 0);
+    // old hot seconds leave the window: 29 hot, 40 cool, 29 hot is not 58 of 60
+    bits = 0; steps = 0;
+    for (int t = 0; t < 29; t++) if (lcp_heat_tick(&bits, 101, &hot)) steps++;
+    for (int t = 0; t < 40; t++) if (lcp_heat_tick(&bits, 70, &hot)) steps++;
+    for (int t = 0; t < 29; t++) if (lcp_heat_tick(&bits, 101, &hot)) steps++;
+    CHECK(steps == 0);
+    // an unreadable temperature (-1) is not hot
+    bits = 0;
+    for (int t = 0; t < 100; t++) CHECK(!lcp_heat_tick(&bits, -1, &hot));
+}
+
 int main(void) {
     test_all_answer();
     test_cpu_never_answers();
@@ -238,6 +267,7 @@ int main(void) {
     test_epp_changes_during_pass();
     test_sched_off();
     test_sched_setup();
+    test_heat();
     printf("%d checks, %d failed\n", checks, fails);
     return fails ? 1 : 0;
 }
