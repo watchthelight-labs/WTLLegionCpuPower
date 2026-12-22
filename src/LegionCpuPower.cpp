@@ -3,8 +3,9 @@
 // LegionCpuPower: lets the Core Ultra 9 275HX (Arrow Lake-HX) in the Legion 5 15IAX10 run at its real clocks and power
 // under macOS 26.
 //
-// Three switches, all on at boot (boot-args -legioncpunohwp / -legioncpunopl / -legioncpunofan turn one off) and switchable at
-// runtime (sudo sysctl -w debug.legioncpu.<name>=0|1):
+// hwp, pl, sched and guard are on at boot (boot-args -legioncpunohwp / -legioncpunopl / -legioncpunosched turn one off);
+// fan is 0 (auto) at boot. All are switchable at runtime (sudo sysctl -w debug.legioncpu.<name>=<value>); the ones
+// described below:
 //
 // hwp  XCPM writes IA32_HWP_REQUEST (0x774) with min/max in 100 MHz ratios (max 54 = 5.4 GHz from MSR 0x1AD). On Arrow
 //      Lake the HWP fields are in per-core-type performance units (about 61 MHz on P-cores, 70 MHz on E-cores here), so
