@@ -29,6 +29,7 @@ check "kext resolves _mp_cpus_call at load" grep -q '"_mp_cpus_call"' src/Legion
 check "kext does not link _mp_cpus_call (Private KPI)" absent '^\s*(extern )?[a-z_ ]*\bmp_cpus_call\s*\(' src/LegionCpuPower.cpp
 check "give-up status text names both causes" grep -q "or the recommended mask is empty" src/LegionCpuPower.cpp
 check "heat guard counts a window, not a run" grep -q 'lcp_heat_tick(&gHotBits' src/LegionCpuPower.cpp
+check "power limit value comes from lcp_pl_want" grep -q 'lcp_pl_want(raw, plOk' src/LegionCpuPower.cpp
 check "the call mode is NOSYNC (2)" grep -q 'define LCP_NOSYNC 2' src/lcp_logic.h
 check "kext takes the curve through lcp_curve_parse" grep -q 'lcp_curve_parse(buf' src/LegionCpuPower.cpp
 

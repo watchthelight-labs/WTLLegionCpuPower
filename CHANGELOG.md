@@ -21,6 +21,7 @@
   it to the EC. `debug.legioncpu.fancurve` now answers EINVAL outside that range, the boot-time script ignores such a
   curve, and LegionFan limits its sliders to 1 to 10 and no longer traps on `nan` or `inf` in its settings file. "Load current" shows a point that the EC reports as 0 as 1 (the kext refuses 0).
   LegionFan was not built or run for this change.
+- The memory controller power limit is not written when reading MSR 0x610 fails (it would have been written as 0 W).
 - Host tests for the pass bookkeeping: `bash tests/run.sh`.
 
 ## 0.4.2 (2026-11-26)

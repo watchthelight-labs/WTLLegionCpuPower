@@ -277,6 +277,16 @@ static void test_curve(void) {
     CHECK(!lcp_curve_ok(z) && !lcp_curve_ok(hi) && lcp_curve_ok(ok));
 }
 
+static void test_pl(void) {
+    uint64_t want = 0xDEAD;
+    // unit shift 3: 1/8 W. PL1 120 W = 960, PL2 168 W = 1344, locked
+    uint64_t raw = (1ULL << 63) | (1344ULL << 32) | 960ULL;
+    CHECK(!lcp_pl_want(0, false, 0, 3, &want) && want == 0xDEAD);   // a failed read writes nothing
+    CHECK(lcp_pl_want(raw, true, 0, 3, &want) && want == (raw & ~(1ULL << 63)));
+    CHECK(lcp_pl_want(raw, true, 60, 3, &want) && (want & 0x7FFF) == 480 && ((want >> 32) & 0x7FFF) == 480 && !(want >> 63));
+    CHECK(lcp_pl_want(raw, true, 200, 3, &want) && (want & 0x7FFF) == 960 && ((want >> 32) & 0x7FFF) == 1344);
+}
+
 int main(void) {
     test_all_answer();
     test_cpu_never_answers();
@@ -288,6 +298,7 @@ int main(void) {
     test_sched_setup();
     test_heat();
     test_curve();
+    test_pl();
     printf("%d checks, %d failed\n", checks, fails);
     return fails ? 1 : 0;
 }

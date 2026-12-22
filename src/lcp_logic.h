@@ -190,4 +190,18 @@ static inline bool lcp_curve_parse(const char *p, uint8_t out[LCP_CURVE_POINTS])
     return true;
 }
 
+// MCHBAR value from MSR 0x610: the lock bit off and, with a cap, PL1 and PL2 held at capW watts. false when MSR 0x610
+// could not be read: writing 0 W into the memory controller would be the lower limit.
+static inline bool lcp_pl_want(uint64_t raw, bool readOk, int capW, unsigned unitShift, uint64_t *want) {
+    if (!readOk) return false;
+    uint64_t w = raw & ~(1ULL << 63);
+    if (capW) {
+        uint64_t cap = (uint64_t)capW << unitShift;
+        if ((w & 0x7FFF) > cap) w = (w & ~0x7FFFULL) | cap;
+        if (((w >> 32) & 0x7FFF) > cap) w = (w & ~(0x7FFFULL << 32)) | (cap << 32);
+    }
+    *want = w;
+    return true;
+}
+
 #endif

@@ -488,15 +488,14 @@ void tick(thread_call_param_t, thread_call_param_t) {
                      (unsigned long long)gMchOriginal);
             gPl = 0;
         } else {
-            uint64_t want = rdmsr64(kMsrPkgPowerLimit) & ~(1ULL << 63);
-            if (gCapW) {
-                uint64_t cap = (uint64_t)gCapW << (unit & 0xF);
-                if ((want & 0x7FFF) > cap) want = (want & ~0x7FFFULL) | cap;
-                if (((want >> 32) & 0x7FFF) > cap) want = (want & ~(0x7FFFULL << 32)) | (cap << 32);
+            bool plOk = false;
+            uint64_t raw = rdmsr64(kMsrPkgPowerLimit, &plOk), want = 0;
+            // a failed read of MSR 0x610 writes nothing: 0 W in the memory controller would be the lower limit
+            if (lcp_pl_want(raw, plOk, gCapW, (unsigned)(unit & 0xF), &want)) {
+                uint64_t cur = ((uint64_t)gMchPl[1] << 32) | gMchPl[0];
+                if (cur != want) writeMch(want);
+                gPlApplied = 1;
             }
-            uint64_t cur = ((uint64_t)gMchPl[1] << 32) | gMchPl[0];
-            if (cur != want) writeMch(want);
-            gPlApplied = 1;
         }
     }
     if (!gPl && gPlApplied && gMchSaved) {
