@@ -10,6 +10,10 @@
 - `-legioncpunosched` skips the scheduler setup completely (it used to read every core with the all-core stop anyway,
   also with `-legioncpunohwp`), and the setup gives up after five tries with `gave up: no HWP range from all recommended
   cpus (or the recommended mask is empty)` in the status instead of repeating every second.
+- LegionCpuProbe no longer stops all cores every 2 s (`mp_rendezvous_no_intrs`). It reads the per-core MSRs on the one
+  core its timer runs on, keeps the last values of every core it has seen and publishes `CpuNN_Tick` for each. The
+  table fills over time. `tools/cpuload.py` finds the cores from the property names and averages only cores read in the
+  last 10 s. Not run on hardware.
 - Host tests for the pass bookkeeping: `bash tests/run.sh`.
 
 ## 0.4.2 (2026-11-26)

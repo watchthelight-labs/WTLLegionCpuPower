@@ -5,10 +5,13 @@
 Prints and saves (outdir/<label>.json): throughput, package power from MSR 0x611 over the middle of the run, per-core
 actual ratio (0x198) and HWP request (0x774) split into P- and E-cores (0x771 highest >= 80 = P), limit reasons (0x64F),
 core and package temperatures (0x19C / 0x1B1 against TjMax in 0x1A2), and the MCHBAR power limit when the probe has it.
-The probe refreshes every 2 s, so the run should be at least 12 s."""
+The probe refreshes every 2 s, so the run should be at least 12 s. It reads one core per sample, so per_core lists every
+core it has seen with its age in ticks; the P and E summaries use only cores read in the last MAX_AGE ticks ("stale"
+counts the others)."""
 import json, os, re, subprocess, sys, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+MAX_AGE = 5  # probe ticks (2 s each): a core read longer ago than this is not averaged with the fresh ones
 
 
 def probe():
@@ -32,14 +35,17 @@ def wait_tick(after):
 
 
 def fields(p):
-    n = p.get("CpuCount", 0)
+    # the probe reads the CPU its timer runs on, so the CPUs that have data are not always 0..n-1
+    cpus = sorted(int(k[3:5]) for k in p if re.fullmatch(r"Cpu\d+_Msr771", k))
     tj = (p.get("Pkg_Msr1A2", 0) >> 16) & 0xFF or 100
     cores = []
-    for c in range(n):
+    for c in cpus:
         g = lambda m: p.get(f"Cpu{c:02d}_Msr{m}", 0)
         cap = g("771")
+        # ticks since this core was read; 0 when the probe does not publish CpuNN_Tick (nothing can be called old then)
+        age = max(0, p.get("Ticks", 0) - p[f"Cpu{c:02d}_Tick"]) if f"Cpu{c:02d}_Tick" in p else 0
         cores.append({
-            "cpu": c, "type": "P" if (cap & 0xFF) >= 80 else "E",
+            "cpu": c, "age": age, "type": "P" if (cap & 0xFF) >= 80 else "E",
             "ratio": (g("198") >> 8) & 0xFF,
             "req_min": g("774") & 0xFF, "req_max": (g("774") >> 8) & 0xFF, "req_epp": (g("774") >> 24) & 0xFF,
             "highest": cap & 0xFF, "temp_c": tj - ((g("19C") >> 16) & 0x7F),
@@ -51,10 +57,11 @@ def fields(p):
 def summarize(cores):
     s = {}
     for t in ("P", "E"):
-        cs = [c for c in cores if c["type"] == t]
+        all_t = [c for c in cores if c["type"] == t]
+        cs = [c for c in all_t if c["age"] <= MAX_AGE]
         if cs:
             r = [c["ratio"] for c in cs]
-            s[t] = {"n": len(cs), "ratio_avg": round(sum(r) / len(r), 1), "ratio_max": max(r),
+            s[t] = {"n": len(cs), "stale": len(all_t) - len(cs), "ratio_avg": round(sum(r) / len(r), 1), "ratio_max": max(r),
                     "req_max": sorted({c["req_max"] for c in cs}), "highest": sorted({c["highest"] for c in cs}),
                     "temp_max_c": max(c["temp_c"] for c in cs)}
     return s

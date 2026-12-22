@@ -21,12 +21,17 @@ check() {  # check <description> <command...>: the command must succeed
 }
 absent() { ! grep -nE "$1" "${@:2}"; }
 
-# no call that stops every CPU or binds a thread, in the kext
-check "no rendezvous or thread_bind in src/" absent 'mp_rendezvous|thread_bind' src/LegionCpuPower.cpp src/lcp_logic.h
+# no call that stops every CPU or binds a thread, in either kext
+check "no rendezvous or thread_bind in src/ and probe/" absent 'mp_rendezvous|thread_bind' src/LegionCpuPower.cpp src/lcp_logic.h probe/LegionCpuProbe.cpp
+check "probe reads its own cpu with interrupts off" grep -q 'ml_set_interrupts_enabled(FALSE)' probe/LegionCpuProbe.cpp
 check "kext queues its passes through lcp_step" grep -q 'lcp_step(&gState' src/LegionCpuPower.cpp
 check "kext resolves _mp_cpus_call at load" grep -q '"_mp_cpus_call"' src/LegionCpuPower.cpp
 check "kext does not link _mp_cpus_call (Private KPI)" absent '^\s*(extern )?[a-z_ ]*\bmp_cpus_call\s*\(' src/LegionCpuPower.cpp
 check "give-up status text names both causes" grep -q "or the recommended mask is empty" src/LegionCpuPower.cpp
 check "the call mode is NOSYNC (2)" grep -q 'define LCP_NOSYNC 2' src/lcp_logic.h
+
+# tools/cpuload.py: cores read long ago are not averaged with fresh ones
+PY=$(command -v python3 || command -v python || echo python3)
+check "cpuload.py leaves stale cores out of its summary" "$PY" tests/test_cpuload.py
 
 exit $fail

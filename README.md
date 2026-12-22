@@ -157,10 +157,18 @@ Nothing is written to disk or NVRAM.
 
 ## The probe
 
-`probe/` is LegionCpuProbe, a read-only kext used to find all this. Every 2 s it publishes the relevant MSRs per core
-(HWP capabilities and requests, current ratio, temperature, limit reasons), the package MSRs (power limits, energy,
+`probe/` is LegionCpuProbe, a read-only kext used to find all this. Every 2 s it publishes the relevant MSRs of one
+core (HWP capabilities and requests, current ratio, temperature, limit reasons), the package MSRs (power limits, energy,
 TjMax, turbo ratios) and the MCHBAR power limit to the IORegistry (`ioreg -r -c LegionCpuProbe`). `tools/cpuload.py`
 reads it while `tools/spin` runs and prints throughput, package watts, per-core-type clocks and limit reasons.
+
+The probe reads the core its timer thread happens to run on, with interrupts off for a few microseconds, and keeps the
+last values of every core it has seen (`CpuNN_Tick` is the sample of the last read). Up to 1.1.0 it read all cores every
+2 s through `mp_rendezvous_no_intrs`, which can panic the machine when one core answers late; a plain kext cannot use the
+queued call the plugin uses, because the kernel does not export it. So the table fills over time instead of at once, and
+under a full load (`tools/cpuload.py`) the timer thread spreads over the cores. `cpuload.py` averages only the cores
+read in the last 10 s and counts the others as `stale` in its JSON.
+The probe should be safe to leave loaded (not run on hardware yet).
 
 ## Build
 

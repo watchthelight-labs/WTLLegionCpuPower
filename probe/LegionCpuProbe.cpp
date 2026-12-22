@@ -5,6 +5,11 @@
 // firmware can set lower), turbo ratio limits, HWP capabilities/requests per CPU, perf status and the
 // "limit reasons" bits that say why the cores are not boosting. Every MSR is read with rdmsr_carefully, so a
 // register this CPU does not have shows up as missing instead of a #GP. Nothing is written.
+//
+// The per-CPU MSRs are read on the CPU that runs the timer, with interrupts off for a few microseconds, and nothing
+// else: a call that reaches the other CPUs (a rendezvous) can panic the machine if one of them answers late, and a
+// plain kext cannot use the safe queued call (it is not exported). The timer thread moves between CPUs, so the table
+// fills over time; CpuNN_Tick says in which sample a CPU was read last.
 
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
@@ -15,7 +20,6 @@
 
 extern "C" {
 int cpu_number(void);
-void mp_rendezvous_no_intrs(void (*action)(void *), void *arg);
 }
 
 namespace {
@@ -55,14 +59,16 @@ struct CpuSample {
     uint64_t val[kMaxCpus][kPerCpuCount];
     uint32_t okMask[kMaxCpus];   // bit i = MSR i read fine
     uint32_t seen[kMaxCpus];
+    uint32_t lastTick[kMaxCpus]; // probe tick of the last read of this CPU
 };
 
-void readPerCpu(void *arg) {
-    auto *s = static_cast<CpuSample *>(arg);
+// on the calling CPU only; interrupts are off, so the thread cannot move to another CPU in the middle
+void readOwnCpu(CpuSample *s, uint32_t tick) {
     int c = cpu_number();
     if (c < 0 || c >= (int)kMaxCpus)
         return;
     s->seen[c] = 1;
+    s->lastTick[c] = tick;
     s->okMask[c] = 0;
     for (unsigned i = 0; i < kPerCpuCount; i++) {
         uint32_t lo = 0, hi = 0;
@@ -136,8 +142,9 @@ void LegionCpuProbe::tick(OSObject *owner, IOTimerEventSource *src) {
 
 void LegionCpuProbe::sample() {
     char key[48];
-    bzero(buf, sizeof(CpuSample));
-    mp_rendezvous_no_intrs(readPerCpu, buf);
+    boolean_t intrs = ml_set_interrupts_enabled(FALSE);
+    readOwnCpu(buf, ticks + 1);
+    ml_set_interrupts_enabled(intrs);
     unsigned cpus = 0;
     for (unsigned c = 0; c < kMaxCpus; c++) {
         if (!buf->seen[c])
@@ -150,8 +157,11 @@ void LegionCpuProbe::sample() {
             else
                 setProperty(key, "missing");
         }
+        snprintf(key, sizeof(key), "Cpu%02u_Tick", c);
+        setProperty(key, buf->lastTick[c], 32);
     }
     setProperty("CpuCount", cpus, 32);
+    setProperty("PerCpu", "own cpu per sample, no cross-cpu call");
     for (uint32_t msr : kPkgMsrs) {
         uint32_t lo = 0, hi = 0;
         snprintf(key, sizeof(key), "Pkg_Msr%03X", msr);
