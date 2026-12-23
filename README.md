@@ -97,15 +97,17 @@ With `hwp=1` the plugin has to write the HWP request of every core, and the sche
 capabilities. Up to 0.4.2 both used `mp_rendezvous_no_intrs`, a call that stops all cores with interrupts off until every
 core has answered. If one core does not answer for about two seconds, the kernel panics.
 
-Two machines panicked that way, the second after one to several hours:
+Three machines panicked with a core that did not answer such a call:
 
 - On the author's Legion 5 15IAX10, several long sessions on the experimental Intel graphics driver
-  ([XeGfx](https://github.com/watchthelight-labs/WTLIntelGfx)).
+  ([XeGfx](https://github.com/watchthelight-labs/WTLIntelGfx)) ended that way after one to several hours.
 - On a tester's ThinkBook 16 G7+ (Core Ultra 5 225H), three `mp_kdp_enter() timed-out` panics on 0.4.1, one with this
   plugin's tick in the backtrace ([issue 1](https://github.com/watchthelight-labs/WTLLegionCpuPower/issues/1)).
+- On KSLengYu's Legion Pro 5 16IAX10 (Core Ultra 7 255HX), 0.4.2 with the default `hwpcheck=60` panicked after two hours
+  idle, with 19 of 20 cores answering ([pull request 3](https://github.com/watchthelight-labs/WTLLegionCpuPower/pull/3)).
 
 The core that panics is not the one that stopped answering, so the stacks do not name the cause, and what stalls that
-core is not known.
+core is not known. 0.4.2 asked 60 times less often than 0.4.1, and the third report shows that this was not enough.
 
 Now the plugin no longer stops anything. It queues the work with `mp_cpus_call` in NOSYNC mode, which puts the call on
 each core's list and returns at once. Every core writes its result into its own slot and sets its bit in a done mask.
@@ -189,6 +191,11 @@ Command Line Tools only, no Xcode project.
 
 [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md) has the measurements, the XCPM disassembly that showed where the request is
 built, and why the plugin turns XCPM's HWP path off instead of patching it.
+
+## Credits
+
+- [KSLengYu](https://github.com/KSLengYu): found that 0.4.2 can still panic, and wrote the version that visits one core at a time ([pull request 3](https://github.com/watchthelight-labs/WTLLegionCpuPower/pull/3)); the queued passes here started from it.
+- [Zephyr-Lyu](https://github.com/Zephyr-Lyu): boot-args for desktops and a wake path, tested on a Core Ultra 7 265K ([pull request 2](https://github.com/watchthelight-labs/WTLLegionCpuPower/pull/2)).
 
 ## Licence
 
