@@ -70,10 +70,11 @@ Three ways to fix it were considered:
   thermal handling and everything else in XCPM keep working.
 
 The plugin finds `_xcpm_hwp_enabled` with Lilu's `KernelPatcher::solveSymbol`, so it is not tied to one build's
-addresses, and it checks the request on every core (one `mp_rendezvous_no_intrs` pass reading two MSRs per core) in
-case any path writes it again: ten times after start, when the flag reads 1 again, when the EPP setting changes, and
-every `hwpcheck` seconds (60). Up to 0.4.1 the pass ran every second; it stops all cores, so 0.4.2 runs it only when
-something can have changed.
+addresses, and it checks the request on every core (a pass reading two MSRs per core) in case any path writes it
+again: ten times after start, when the flag reads 1 again, when the EPP setting changes, and every `hwpcheck` seconds
+(60). Up to 0.4.1 the pass ran every second through `mp_rendezvous_no_intrs`, which stops all cores until each has
+answered; 0.4.2 ran it only when something can have changed. Now the pass is queued with `mp_cpus_call` (NOSYNC) and
+never waited for, see the README.
 
 ## Result
 
@@ -81,7 +82,8 @@ With both fixes, at boot: 1 thread 411-424 Mops/s (P-cores reach ratio 47), 24 t
 next limit on a laptop: the package reaches 100-104 C and the CPU's thermal throttling (TjMax 105 C with an offset of 2)
 lowers the clocks. The heat guard in the plugin is extra. The first version dropped to the firmware's 30 W after 30 s at
 100 C, which cut a Cinebench run in half; since 0.3.3 it steps the limit down from the measured package power, 10 W at
-a time with a 45 W floor, and back up 5 W per 30 s once the package is below 90 C.
+a time with a 45 W floor, and back up 5 W per 30 s once the package is below 90 C. It steps when 30 of the last 60 s were
+at 100 C or more; counting 60 in a row never fired on this cooler, which swings between 93 and 104 C.
 
 ## Things this does not do
 

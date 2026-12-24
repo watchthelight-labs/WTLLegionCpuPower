@@ -44,6 +44,8 @@ enum Profile: String, CaseIterable {
 }
 
 final class Fan: ObservableObject {
+    // the EC's fan levels are 1 to 10; anything else (and nan or inf from a damaged settings file) is pulled into range
+    static func level(_ d: Double) -> Double { d.isFinite ? min(10, max(1, d.rounded())) : 5 }
     @Published var rpm1 = 0
     @Published var rpm2 = 0
     @Published var kextMode = -1
@@ -75,7 +77,7 @@ final class Fan: ObservableObject {
             if kv[0] == "mode", let m = Mode(rawValue: kv[1]) { mode = m }
             if kv[0] == "curve" {
                 let v = kv[1].split(separator: ",").compactMap { Double($0) }
-                if v.count == 10 { curve = v }
+                if v.count == 10 { curve = v.map(Fan.level) }
             }
             if kv[0] == "profile", let p = Profile(rawValue: kv[1]) { profile = p }
             if kv[0] == "sched" { sched = kv[1] != "0" }
@@ -108,13 +110,11 @@ final class Fan: ObservableObject {
     func curveFromKext() {
         guard let c = sysctlString("debug.legioncpu.fancurve") else { return }
         let v = c.split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
-        if v.count == 10 { curve = v }
+        if v.count == 10 { curve = v.map(Fan.level) }
     }
 
-    var upper: Double { max(10, (curve.max() ?? 10) * 1.5).rounded() }
-
     func save() {
-        let c = curve.map { String(Int($0.rounded())) }.joined(separator: ",")
+        let c = curve.map { String(Int(Fan.level($0))) }.joined(separator: ",")
         let text = "mode=\(mode.rawValue)\ncurve=\(c)\nprofile=\(profile.rawValue)\nsched=\(sched ? 1 : 0)\n"
             + "guard=\(guardOn ? 1 : 0)\ngpuboost=\(gpuBoost ? 1 : 0)\n"
         // write beside, then rename: the daemon never reads a half-written file
@@ -286,8 +286,8 @@ struct CurveView: View {
                 HStack(alignment: .bottom, spacing: 10) {
                     ForEach(0..<10, id: \.self) { i in
                         VStack(spacing: 6) {
-                            Text("\(Int(fan.curve[i].rounded()))").monospacedDigit().font(.callout.weight(.semibold))
-                            Slider(value: $fan.curve[i], in: 0...fan.upper, step: 1)
+                            Text("\(Int(Fan.level(fan.curve[i])))").monospacedDigit().font(.callout.weight(.semibold))
+                            Slider(value: $fan.curve[i], in: 1...10, step: 1)
                                 .rotationEffect(.degrees(-90))
                                 .frame(width: 140, height: 24)
                                 .frame(width: 24, height: 140)
