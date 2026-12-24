@@ -43,7 +43,7 @@
 - Booted on the Legion 5 15IAX10 with macOS 26.7.3 beta (25G416): P-core and E-core ranges, scheduler masks and power
   limit as with 0.4.1.
 
-## 0.4.1 (2026-10-19)
+## 0.4.1 (2026-10-27)
 
 - `debug.legioncpu.sched` (0.4.0, on by default in the kext): the scheduler prefers the favoured P-cores and avoids the
   E-cores by writing the per-processor-set preferred and migration masks. Offsets are checked against the kernel first;
