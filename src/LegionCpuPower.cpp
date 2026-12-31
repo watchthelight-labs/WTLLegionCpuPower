@@ -41,9 +41,10 @@
 //      (+0x8a0, +0x8a8; same on 25G241 and 25G332) are checked against the instructions in choose_processor_smt before
 //      any write, so a build that moves them turns the scheduler part off instead of writing to the wrong field.
 //
-// Gates: CPUID family 6 model 0xC5/0xC6 (read with the instruction, not the OpenCore-spoofed kernel copy), Tahoe only,
-// and the _xcpm_hwp_enabled symbol must resolve. Boot-arg -legioncpuoff disables the kext.
+// The above describes Tahoe. Sequoia has a separate, opt-in HWP experiment
+// with no private kernel symbols. Boot-arg -legioncpuoff disables the kext.
 
+#include "SequoiaHwp.hpp"
 #include <Headers/plugin_start.hpp>
 #include <Headers/kern_api.hpp>
 #include <Headers/kern_util.hpp>
@@ -474,8 +475,54 @@ void tick(thread_call_param_t, thread_call_param_t) {
     thread_call_enter_delayed(gTick, deadline);
 }
 
+// Darwin 24: leave XCPM in control. Only issue a pass on a user transition
+// or thermal cutout. In particular, never poll every CPU to fight XCPM.
+SequoiaHwp gRequests[kMaxCpus]{};
+struct SequoiaPass { bool enable; unsigned epp, passed, failed; };
+
+void sequoiaPerCpu(void *arg) {
+    auto &p = *static_cast<SequoiaPass *>(arg);
+    int cpu = cpu_number();
+    uint32_t a, b, c, d;
+    asm volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(6), "c"(0));
+    bool ok = cpu >= 0 && cpu < (int)kMaxCpus && (a & 0x480) == 0x480 && // HWP and EPP
+              gRequests[cpu].update(p.enable, p.epp, rdmsr64, wrmsr64);
+    __atomic_fetch_add(ok ? &p.passed : &p.failed, 1, __ATOMIC_RELAXED);
+}
+
+void sequoiaTick(thread_call_param_t, thread_call_param_t) {
+    int temp = pkgTempC();
+    bool enable = __atomic_load_n(&gHwp, __ATOMIC_RELAXED);
+    int epp = __atomic_load_n(&gEpp, __ATOMIC_RELAXED);
+    if (temp <= 0 || temp >= 95) {
+        enable = false;
+        __atomic_store_n(&gHwp, 0, __ATOMIC_RELAXED);
+    }
+    if (enable != bool(gHwpApplied) || (enable && epp != gEppApplied)) {
+        SequoiaPass pass{enable, (unsigned)epp, 0, 0};
+        mp_rendezvous_no_intrs(sequoiaPerCpu, &pass);
+        unsigned restoreFailed = 0;
+        if (enable && (pass.failed || !pass.passed)) {
+            enable = false;
+            __atomic_store_n(&gHwp, 0, __ATOMIC_RELAXED);
+            SequoiaPass release{};
+            mp_rendezvous_no_intrs(sequoiaPerCpu, &release);
+            restoreFailed = release.failed;
+        }
+        gHwpApplied = enable;
+        gEppApplied = epp;
+        snprintf(gStatus, sizeof(gStatus), "sequoia, last pass: hwp %d, epp %d, passed %u, failed %u, rollback failures %u, pkg %d C",
+                 gHwpApplied, epp, pass.passed, pass.failed, restoreFailed, temp);
+    }
+    uint64_t deadline;
+    clock_interval_to_deadline(1, NSEC_PER_SEC, &deadline);
+    thread_call_enter_delayed(gTick, deadline);
+}
+
 int sysctlInt(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
-    int v = *static_cast<int *>(arg1);
+    bool sequoia = getKernelVersion() == KernelVersion::Sequoia;
+    int *value = static_cast<int *>(arg1);
+    int v = sequoia ? __atomic_load_n(value, __ATOMIC_RELAXED) : *value;
     int err = sysctl_handle_int(oidp, &v, 0, req);
     if (err || !req->newptr) return err;
     if (arg1 == &gEpp) {
@@ -486,6 +533,11 @@ int sysctlInt(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *
         if (v < 0 || v > 86400) return EINVAL;
     } else if (v != 0 && v != 1) {
         return EINVAL;
+    }
+    if (sequoia) {
+        if (arg1 != &gHwp && arg1 != &gEpp) return ENOTSUP;
+        __atomic_store_n(value, v, __ATOMIC_RELAXED);
+        return 0;
     }
     if (arg1 == &gHwp && v && !gXcpmHwpEnabled) return ENOTSUP;
     if (!gCpuOk && v && arg1 != &gEpp && arg1 != &gFan && arg1 != &gHwpCheck) return ENOTSUP;
@@ -521,6 +573,28 @@ extern struct sysctl_oid sysctl__debug_legioncpu, sysctl__debug_legioncpu_hwp, s
 namespace {
 void pluginStart() {
     gCpuOk = arrowLake();
+    if (getKernelVersion() == KernelVersion::Sequoia) {
+        if (!gCpuOk || !checkKernelArgument("-legioncpusequoia") ||
+            checkKernelArgument("-legioncpunohwp") || checkKernelArgument("-x")) return;
+        uint32_t a, b, c, d;
+        asm volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0), "c"(0));
+        if (a < 6 || b != 0x756e6547 || d != 0x49656e69 || c != 0x6c65746e) return;
+        asm volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1), "c"(0));
+        if (c & (1U << 31)) return;
+        gHwp = gPl = gSched = 0;
+        gEpp = 128;
+        lilu.onPatcherLoadForce([](void *, KernelPatcher &) {
+            gTick = thread_call_allocate(sequoiaTick, nullptr);
+            if (!gTick) return;
+            snprintf(gStatus, sizeof(gStatus), "sequoia, hwp 0, no passes yet");
+            sysctl_register_oid(&sysctl__debug_legioncpu);
+            sysctl_register_oid(&sysctl__debug_legioncpu_hwp);
+            sysctl_register_oid(&sysctl__debug_legioncpu_epp);
+            sysctl_register_oid(&sysctl__debug_legioncpu_status);
+            thread_call_enter(gTick);
+        });
+        return;
+    }
     if (!gCpuOk) gHwp = gPl = 0;
     if (checkKernelArgument("-legioncpunohwp")) gHwp = 0;
     if (checkKernelArgument("-legioncpunopl")) gPl = 0;
@@ -591,7 +665,7 @@ PluginConfiguration ADDPR(config) {
     arrsize(bootargDebug),
     bootargBeta,
     arrsize(bootargBeta),
-    KernelVersion::Tahoe,
+    KernelVersion::Sequoia,
     KernelVersion::Tahoe,
     pluginStart
 };

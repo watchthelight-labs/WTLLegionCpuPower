@@ -35,11 +35,28 @@ throttling takes over before 120 W or 5.4 GHz is reached. Better cooling (a stan
 
 - Intel Arrow Lake: CPUID family 6, model 0xC5 or 0xC6. The plugin reads the model with the CPUID instruction, so an
   OpenCore `Cpuid1Data` spoof does not hide it. On any other CPU it loads and does nothing.
-- macOS Tahoe (Darwin 25). The HWP fix needs the kernel symbol `_xcpm_hwp_enabled`; if it is missing, that fix stays off.
+- macOS Tahoe (Darwin 25) for the full feature set. The HWP fix needs the kernel symbol `_xcpm_hwp_enabled`; if it is missing, that fix stays off.
 - XCPM active (`sysctl machdep.xcpm.mode` = 1), with `plugin-type` = 1 on the first CPU (SSDT-PLUG or SSDT-PLUG-ALT).
 - Lilu 1.7.x.
 
-## Install
+## Experimental HWP on Sequoia (Darwin 24)
+
+This path has only been tested with mock registers and a cross-build. Use a separate test EFI and keep a working
+boot entry. Build the plugin from source, load it after Lilu with `MinKernel` 24.0.0 and `MaxKernel` 24.99.99, and
+add `-legioncpusequoia`. Safe mode, `-legioncpuoff` and `-legioncpunohwp` disable the experiment. No scheduler,
+power-limit, fan or private XCPM changes run on Sequoia. The Tahoe instructions below do not apply.
+
+HWP starts off. With XCPM active, check `sysctl debug.legioncpu.status`, then use
+`sudo sysctl -w debug.legioncpu.hwp=1` for one pass. Changing `debug.legioncpu.epp` (default 128) while enabled
+requests another pass. Check status again after two seconds. It describes the last pass, not the current clock.
+XCPM can replace a request at any time. There is no periodic reapplication. The passes still have the
+[cross-CPU timeout risk](#open-question-the-cross-cpu-call).
+
+Use `sudo sysctl -w debug.legioncpu.hwp=0` to release requests. The plugin attempts to restore each previous value
+only while its own request is still present. An invalid package temperature or a reading of 95 C or higher also
+turns HWP control off. If a pass or rollback fails, reboot with the original EFI.
+
+## Install (Tahoe)
 
 1. Download `LegionCpuPower.kext` from the releases (or build it, below) and put it in `EFI/OC/Kexts`.
 2. Add it to `Kernel > Add` after Lilu, with `MinKernel` 25.0.0 and `MaxKernel` 25.99.99.
